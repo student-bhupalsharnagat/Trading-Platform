@@ -288,7 +288,7 @@ export class HierarchyService {
         user.is_verified ?? true,
         user.status || 'active',
         user.account_type || 'real',
-        user.demo_balance || 1000000.0,
+        user.demo_balance ?? (user.account_type === 'demo' ? 1000000.0 : 0.0),
         user.master_id || null,
         user.broker_id || null,
         user.sub_broker_id || null,
@@ -1172,7 +1172,7 @@ export class HierarchyService {
       tenant_id: tenantId,
       is_verified: true,
       status: status as any,
-      demo_balance: initialBalance > 0 ? initialBalance : (existing.demo_balance || 1000000.0),
+      demo_balance: initialBalance > 0 ? initialBalance : (existing.demo_balance ?? 0.0),
       client_code: existing.user_id.toUpperCase(),
       created_at: (existing as any).created_at || new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -1184,7 +1184,7 @@ export class HierarchyService {
     }
 
     // Persist to Postgres
-    existing.demo_balance = initialBalance > 0 ? initialBalance : (existing.demo_balance || 1000000.0);
+    existing.demo_balance = initialBalance > 0 ? initialBalance : (existing.demo_balance ?? 0.0);
     existing.is_verified = true;
     await this.persistUserToPostgres(existing, tenantId);
 
@@ -1220,7 +1220,7 @@ export class HierarchyService {
           status,
           is_verified: true,
           account_type: 'real',
-          demo_balance: initialBalance > 0 ? initialBalance : 1000000.0,
+          demo_balance: initialBalance > 0 ? initialBalance : (existing.demo_balance ?? 0.0),
           tenant_id: tenantId,
         }, tenantId);
       } catch (mapErr: any) {

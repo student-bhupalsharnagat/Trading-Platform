@@ -2178,8 +2178,18 @@ router.get('/trading/clients', async (req: InternalAuthorizedRequest, res: Respo
     const page = parseInt(req.query.page as string, 10) || 1;
     const limit = parseInt(req.query.limit as string, 10) || 250;
     const search = req.query.search as string;
+    const masterId = (req.query.masterId || req.query.master_id) as string;
+    const brokerId = (req.query.brokerId || req.query.broker_id) as string;
+    const subBrokerId = (req.query.subBrokerId || req.query.sub_broker_id) as string;
 
-    const result = await authoritativeTradingDataService.getClientsPaged(tenantId, { page, limit, search });
+    const result = await authoritativeTradingDataService.getClientsPaged(tenantId, {
+      page,
+      limit,
+      search,
+      masterId,
+      brokerId,
+      subBrokerId,
+    });
     res.json({ success: true, ...result });
   } catch (err: any) {
     console.warn('[INTERNAL /trading/clients] Degraded fallback:', err?.message);

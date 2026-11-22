@@ -128,6 +128,10 @@ export interface TradeExecutedPayload extends HierarchyEventScope {
   realized_pnl?: number;
   executedAt?: string;
   executed_at?: string;
+  balance?: number;
+  availableBalance?: number;
+  walletBalance?: number;
+  ledgerBalance?: number;
 }
 
 export interface LedgerUpdatedPayload extends HierarchyEventScope {
@@ -141,6 +145,10 @@ export interface LedgerUpdatedPayload extends HierarchyEventScope {
   amount: number;
   balanceBefore: number;
   balanceAfter: number;
+  balance?: number;
+  availableBalance?: number;
+  walletBalance?: number;
+  ledgerBalance?: number;
   reference?: string;
   createdBy?: string;
   updatedAt?: string;
@@ -202,6 +210,10 @@ export interface FundTransactionPayload extends HierarchyEventScope {
   referenceId?: string;
   balanceBefore?: number;
   balanceAfter?: number;
+  balance?: number;
+  availableBalance?: number;
+  walletBalance?: number;
+  ledgerBalance?: number;
   approvedBy?: string;
   reason?: string;
   createdAt?: string;

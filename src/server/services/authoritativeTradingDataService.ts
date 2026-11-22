@@ -1233,7 +1233,7 @@ export class AuthoritativeTradingDataService {
         for (const u of allUsers) {
           if (!seenWallets.has(u.user_id)) {
             seenWallets.add(u.user_id);
-            totalAvailableBalance += Number(u.demo_balance || 1000000);
+            totalAvailableBalance += Number(u.demo_balance !== undefined ? u.demo_balance : 0);
           }
         }
       }
@@ -1307,7 +1307,7 @@ export class AuthoritativeTradingDataService {
       wallet = await postgresWalletRepository.getOrCreateWallet(
         tenantId,
         resolvedUserId,
-        user.demo_balance || 1000000.0
+        user.demo_balance !== undefined ? Number(user.demo_balance) : 0.0
       );
     }
 
@@ -1560,7 +1560,7 @@ export class AuthoritativeTradingDataService {
         for (const u of allUsers) {
           if (!seenWallets.has(u.user_id)) {
             seenWallets.add(u.user_id);
-            totalAvailableBalance += Number(u.demo_balance || 1000000);
+            totalAvailableBalance += Number(u.demo_balance !== undefined ? u.demo_balance : 0);
           }
         }
       }
@@ -1968,6 +1968,10 @@ export class AuthoritativeTradingDataService {
         referenceId: tx.reference_id,
         balanceBefore,
         balanceAfter: newBal,
+        balance: newBal,
+        availableBalance: newBal,
+        walletBalance: newBal,
+        ledgerBalance: newBal,
         approvedBy: adminId,
         createdAt: tx.created_at || nowIso,
         timestamp: nowIso,
@@ -2023,6 +2027,10 @@ export class AuthoritativeTradingDataService {
         amount: Number(tx.amount),
         balanceBefore,
         balanceAfter: newBal,
+        balance: newBal,
+        availableBalance: newBal,
+        walletBalance: newBal,
+        ledgerBalance: newBal,
         reference: `Admin Approved ${tx.transaction_type} [${tx.reference_id || tx.id}]`,
         createdBy: adminId,
         masterId: hLinks.masterId,
@@ -2139,7 +2147,14 @@ export class AuthoritativeTradingDataService {
    */
   public async getClientsPaged(
     tenantId: string,
-    options: { page?: number; limit?: number; search?: string } = {}
+    options: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      masterId?: string;
+      brokerId?: string;
+      subBrokerId?: string;
+    } = {}
   ) {
     const cleanTenant = sanitizeTenant(tenantId) || 'TNT-001';
     const isDefault = isDefaultTenant(cleanTenant);
@@ -2167,18 +2182,23 @@ export class AuthoritativeTradingDataService {
           u.demo_balance,
           u.parent_id,
           u.broker_id,
+          u.master_id,
+          u.sub_broker_id,
           u.hierarchy_path,
-          COALESCE(cm.master_id, u.parent_id) as cm_master_id,
+          COALESCE(cm.master_id, u.master_id, u.parent_id) as cm_master_id,
           COALESCE(cm.broker_id, u.broker_id) as cm_broker_id,
-          cm.sub_broker_id as cm_sub_broker_id,
-          COALESCE(w.available_balance, u.demo_balance, 1000000.00) as available_balance,
+          COALESCE(cm.sub_broker_id, u.sub_broker_id) as cm_sub_broker_id,
+          COALESCE(w.available_balance, u.demo_balance, 0.00) as available_balance,
           COALESCE(w.blocked_balance, 0) as blocked_balance,
           COALESCE(w.used_margin, 0) as used_margin,
           COALESCE(w.realized_pnl, 0) as realized_pnl,
           COUNT(*) OVER() as total_count
         FROM users u
         LEFT JOIN client_mappings cm ON (cm.user_id = u.user_id OR cm.client_id = u.id)
-        LEFT JOIN trading_wallets w ON (LOWER(w.user_id) = LOWER(u.user_id) AND (w.tenant_id = u.tenant_id OR w.tenant_id = 'TNT-001' OR w.tenant_id = 'vertex-default'))
+        LEFT JOIN trading_wallets w ON (
+          (LOWER(w.user_id) = LOWER(u.user_id) OR LOWER(w.user_id) = LOWER(u.id))
+          AND (w.tenant_id = u.tenant_id OR w.tenant_id = ANY($1) OR w.tenant_id = 'TNT-001' OR w.tenant_id = 'vertex-default')
+        )
         WHERE (u.role = 'CLIENT' OR u.role IS NULL OR u.role = 'USER')
           AND (u.tenant_id = ANY($1) OR $2 = true OR u.tenant_id IS NULL)
       `;
@@ -2187,6 +2207,25 @@ export class AuthoritativeTradingDataService {
         const q = `%${options.search.trim().toLowerCase()}%`;
         params.push(q);
         sql += ` AND (LOWER(u.user_id) LIKE $${params.length} OR LOWER(u.full_name) LIKE $${params.length} OR LOWER(COALESCE(u.email, '')) LIKE $${params.length} OR u.mobile LIKE $${params.length})`;
+      }
+
+      if (options.masterId && options.masterId.trim().length > 0) {
+        const mId = options.masterId.trim();
+        params.push(mId);
+        params.push(`%.${mId}.%`);
+        sql += ` AND (u.master_id = $${params.length - 1} OR cm.master_id = $${params.length - 1} OR u.parent_id = $${params.length - 1} OR u.hierarchy_path LIKE $${params.length})`;
+      }
+      if (options.brokerId && options.brokerId.trim().length > 0) {
+        const bId = options.brokerId.trim();
+        params.push(bId);
+        params.push(`%.${bId}.%`);
+        sql += ` AND (u.broker_id = $${params.length - 1} OR cm.broker_id = $${params.length - 1} OR u.parent_id = $${params.length - 1} OR u.hierarchy_path LIKE $${params.length})`;
+      }
+      if (options.subBrokerId && options.subBrokerId.trim().length > 0) {
+        const sbId = options.subBrokerId.trim();
+        params.push(sbId);
+        params.push(`%.${sbId}.%`);
+        sql += ` AND (u.sub_broker_id = $${params.length - 1} OR cm.sub_broker_id = $${params.length - 1} OR u.parent_id = $${params.length - 1} OR u.hierarchy_path LIKE $${params.length})`;
       }
 
       sql += ` ORDER BY u.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2};`;
@@ -2252,6 +2291,7 @@ export class AuthoritativeTradingDataService {
             tenantId: row.tenant_id || cleanTenant,
             createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
             balance: availBal,
+            availableBalance: availBal,
             ledgerBalance: availBal,
             available_balance: availBal,
             walletBalance,
@@ -2261,6 +2301,7 @@ export class AuthoritativeTradingDataService {
             marginUsed: usedMargin,
             unrealizedPnL,
             unrealized_pnl: unrealizedPnL,
+            openPnL: unrealizedPnL,
             mtmPnl: unrealizedPnL,
             totalEquity,
             total_equity: totalEquity,
@@ -2307,6 +2348,43 @@ export class AuthoritativeTradingDataService {
       );
     }
 
+    if (options.masterId) {
+      const mId = options.masterId.toLowerCase();
+      clients = clients.filter((c) => {
+        const h = this.resolveHierarchyLinks(c);
+        return (
+          (h.masterId && h.masterId.toLowerCase() === mId) ||
+          ((c as any).master_id && String((c as any).master_id).toLowerCase() === mId) ||
+          (c.parent_id && String(c.parent_id).toLowerCase() === mId) ||
+          (c.hierarchy_path && c.hierarchy_path.toLowerCase().includes(`.${mId}.`))
+        );
+      });
+    }
+    if (options.brokerId) {
+      const bId = options.brokerId.toLowerCase();
+      clients = clients.filter((c) => {
+        const h = this.resolveHierarchyLinks(c);
+        return (
+          (h.brokerId && h.brokerId.toLowerCase() === bId) ||
+          (c.broker_id && String(c.broker_id).toLowerCase() === bId) ||
+          (c.parent_id && String(c.parent_id).toLowerCase() === bId) ||
+          (c.hierarchy_path && c.hierarchy_path.toLowerCase().includes(`.${bId}.`))
+        );
+      });
+    }
+    if (options.subBrokerId) {
+      const sbId = options.subBrokerId.toLowerCase();
+      clients = clients.filter((c) => {
+        const h = this.resolveHierarchyLinks(c);
+        return (
+          (h.subBrokerId && h.subBrokerId.toLowerCase() === sbId) ||
+          ((c as any).sub_broker_id && String((c as any).sub_broker_id).toLowerCase() === sbId) ||
+          (c.parent_id && String(c.parent_id).toLowerCase() === sbId) ||
+          (c.hierarchy_path && c.hierarchy_path.toLowerCase().includes(`.${sbId}.`))
+        );
+      });
+    }
+
     const total = clients.length;
     const allMemPos = getAllTenantPositions();
     const memClientPnlMap = new Map<string, number>();
@@ -2327,7 +2405,8 @@ export class AuthoritativeTradingDataService {
     }
 
     const pagedClients = clients.slice(offset, offset + limit).map((c) => {
-      const availBal = c.demo_balance !== undefined ? c.demo_balance : 1000000;
+      const memWallet = getTenantWallet(cleanTenant);
+      const availBal = (c as any).balance !== undefined ? Number((c as any).balance) : (c.demo_balance !== undefined ? Number(c.demo_balance) : (memWallet ? Number(memWallet.availableBalance || 0) : 0));
       const blockedBal = 0;
       const usedMargin = 0;
       const cUid = String(c.user_id || '').toLowerCase();
@@ -2360,6 +2439,7 @@ export class AuthoritativeTradingDataService {
         tenantId: c.tenant_id || cleanTenant,
         createdAt: c.created_at,
         balance: availBal,
+        availableBalance: availBal,
         ledgerBalance: availBal,
         available_balance: availBal,
         walletBalance,
@@ -2369,6 +2449,7 @@ export class AuthoritativeTradingDataService {
         marginUsed: usedMargin,
         unrealizedPnL,
         unrealized_pnl: unrealizedPnL,
+        openPnL: unrealizedPnL,
         mtmPnl: unrealizedPnL,
         totalEquity,
         total_equity: totalEquity,
@@ -2967,7 +3048,7 @@ export class AuthoritativeTradingDataService {
               id: `wal-${u.user_id}`,
               tenant_id: cleanTenant,
               user_id: u.user_id,
-              available_balance: Number(u.demo_balance || 1000000),
+              available_balance: Number(u.demo_balance !== undefined ? u.demo_balance : 0),
               blocked_balance: 0,
               used_margin: 0,
               realized_pnl: 0,
@@ -3151,7 +3232,48 @@ export class AuthoritativeTradingDataService {
     let singleClientAccount: any = null;
     if (options.userId) {
       try {
-        singleClientAccount = await this.getClientAccount(cleanTenant, options.userId);
+        const rawAccount = await this.getClientAccount(cleanTenant, options.userId);
+        if (rawAccount) {
+          const uId = rawAccount.trading_user_id || rawAccount.identity?.user_id || options.userId;
+          const userObj = db.findUserByUserId(uId) || db.findUserById(uId);
+          const hLinks = this.resolveHierarchyLinks(userObj || rawAccount);
+          const availBal = Number(rawAccount.account?.wallet_available_balance ?? rawAccount.account?.balance ?? 0);
+          const usedMargin = Number(rawAccount.account?.used_margin ?? 0);
+          const unrealizedPnL = Number(rawAccount.account?.unrealized_pnl ?? 0);
+          const totalEquity = Number(rawAccount.account?.equity ?? (availBal + unrealizedPnL));
+
+          singleClientAccount = {
+            id: userObj?.id || rawAccount.identity?.id || uId,
+            userId: uId,
+            clientCode: safeUpper(uId, 'CLIENT'),
+            masterId: hLinks.masterId,
+            master_id: hLinks.masterId,
+            brokerId: hLinks.brokerId,
+            broker_id: hLinks.brokerId,
+            subBrokerId: hLinks.subBrokerId,
+            sub_broker_id: hLinks.subBrokerId,
+            name: userObj?.full_name || rawAccount.identity?.full_name || uId,
+            fullName: userObj?.full_name || rawAccount.identity?.full_name || uId,
+            email: userObj?.email || rawAccount.identity?.email,
+            phone: userObj?.mobile || rawAccount.identity?.mobile,
+            balance: availBal,
+            availableBalance: availBal,
+            ledgerBalance: availBal,
+            available_balance: availBal,
+            walletBalance: availBal,
+            wallet_balance: availBal,
+            marginUsed: usedMargin,
+            used_margin: usedMargin,
+            openPnL: unrealizedPnL,
+            unrealizedPnL,
+            unrealized_pnl: unrealizedPnL,
+            totalEquity,
+            total_equity: totalEquity,
+            equity: totalEquity,
+            marginAvailable: totalEquity,
+            ...rawAccount,
+          };
+        }
       } catch {}
     }
 
@@ -3174,7 +3296,7 @@ export class AuthoritativeTradingDataService {
       client: singleClientAccount || undefined,
       metrics: {
         totalUnrealizedPnL: Number(totalUnrealizedPnL.toFixed(2)),
-        totalEquity: Number((((singleClientAccount?.account?.equity) ?? (clients[0]?.totalEquity ?? 1000000)) + totalUnrealizedPnL).toFixed(2)),
+        totalEquity: Number((((singleClientAccount?.account?.equity ?? singleClientAccount?.totalEquity) ?? (clients[0]?.totalEquity ?? 0)) + totalUnrealizedPnL).toFixed(2)),
         totalUsedMargin: Number(totalUsedMargin.toFixed(2)),
         openPositionsCount: positions.length,
         timestamp: Date.now(),

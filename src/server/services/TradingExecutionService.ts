@@ -676,6 +676,10 @@ export class TradingExecutionService {
         realized_pnl: cleanNumeric(newTrade.realized_pnl || 0),
         executedAt: newTrade.executed_at,
         executed_at: newTrade.executed_at,
+        balance: cleanNumeric(updatedWallet.available_balance),
+        availableBalance: cleanNumeric(updatedWallet.available_balance),
+        walletBalance: cleanNumeric(updatedWallet.available_balance),
+        ledgerBalance: cleanNumeric(updatedWallet.available_balance),
       };
 
       await transactionalOutboxService.enqueue(
@@ -779,6 +783,10 @@ export class TradingExecutionService {
         amount: realizedPnL !== 0 ? Math.abs(realizedPnL) : requiredMargin,
         balanceBefore: wallet.available_balance,
         balanceAfter: updatedWallet.available_balance,
+        balance: cleanNumeric(updatedWallet.available_balance),
+        availableBalance: cleanNumeric(updatedWallet.available_balance),
+        walletBalance: cleanNumeric(updatedWallet.available_balance),
+        ledgerBalance: cleanNumeric(updatedWallet.available_balance),
         reference: realizedPnL !== 0 ? `Trade PnL for ${inst.symbol}` : `Trade execution margin for ${inst.symbol}`,
         createdBy: 'SYSTEM',
         masterId: hierarchy.masterId,
@@ -1261,6 +1269,10 @@ export class TradingExecutionService {
         realized_pnl: Number(tradeExitPnL),
         executedAt: closeTrade.executed_at,
         executed_at: closeTrade.executed_at,
+        balance: cleanNumeric(updatedWallet.available_balance),
+        availableBalance: cleanNumeric(updatedWallet.available_balance),
+        walletBalance: cleanNumeric(updatedWallet.available_balance),
+        ledgerBalance: cleanNumeric(updatedWallet.available_balance),
       };
 
       await transactionalOutboxService.enqueue(
@@ -1284,6 +1296,10 @@ export class TradingExecutionService {
         amount: tradeExitPnL !== 0 ? Math.abs(tradeExitPnL) : releasedMargin,
         balanceBefore: wallet.available_balance,
         balanceAfter: updatedWallet.available_balance,
+        balance: cleanNumeric(updatedWallet.available_balance),
+        availableBalance: cleanNumeric(updatedWallet.available_balance),
+        walletBalance: cleanNumeric(updatedWallet.available_balance),
+        ledgerBalance: cleanNumeric(updatedWallet.available_balance),
         reference: `Position square-off ${pos.instrument_id}`,
         createdBy: 'SYSTEM',
         masterId: closeHierarchy.masterId,

@@ -489,6 +489,8 @@ export class InternalEventDispatcher {
     const val = Number(params.executionValue ?? params.execution_value ?? params.totalValue ?? (qty * price));
     const executedAt = params.executedAt || params.executed_at || new Date().toISOString();
     const hierarchy = this.resolveHierarchyContext(params);
+    const bal = params.balance ?? params.availableBalance ?? params.walletBalance ?? params.ledgerBalance;
+    const numBal = bal !== undefined ? Number(bal) : undefined;
 
     const payload: TradeExecutedPayload = {
       id: tradeId,
@@ -524,6 +526,10 @@ export class InternalEventDispatcher {
       realized_pnl: Number(params.realized_pnl ?? params.realizedPnl ?? 0),
       executedAt,
       executed_at: executedAt,
+      balance: numBal,
+      availableBalance: numBal,
+      walletBalance: numBal,
+      ledgerBalance: numBal,
     };
 
     this.broadcastRealtimeEvent('trade.executed', params.tenantId, payload, {
@@ -554,6 +560,8 @@ export class InternalEventDispatcher {
     const hierarchy = this.resolveHierarchyContext(params);
     const updatedAt = params.updatedAt || new Date().toISOString();
     const entryId = params.entryId || params.transactionId || `LED-${Date.now()}`;
+    const bal = params.balance ?? params.availableBalance ?? params.walletBalance ?? params.ledgerBalance ?? (Number.isFinite(Number(params.balanceAfter)) ? Number(params.balanceAfter) : undefined);
+    const numBal = bal !== undefined ? Number(bal) : undefined;
 
     const payload: LedgerUpdatedPayload = {
       ...params,
@@ -566,6 +574,10 @@ export class InternalEventDispatcher {
       amount: Number(params.amount),
       balanceBefore: Number(params.balanceBefore),
       balanceAfter: Number(params.balanceAfter),
+      balance: numBal,
+      availableBalance: numBal,
+      walletBalance: numBal,
+      ledgerBalance: numBal,
       updatedAt,
     };
 
@@ -963,6 +975,8 @@ export class InternalEventDispatcher {
     payload: FundTransactionPayload
   ): Promise<InternalEvent<FundTransactionPayload>> {
     const hierarchy = this.resolveHierarchyContext(payload);
+    const bal = payload.balance ?? payload.availableBalance ?? payload.walletBalance ?? payload.ledgerBalance ?? (Number.isFinite(Number(payload.balanceAfter)) ? Number(payload.balanceAfter) : undefined);
+    const numBal = bal !== undefined ? Number(bal) : undefined;
     const enrichedPayload: FundTransactionPayload = {
       ...payload,
       id: payload.id || payload.transactionId,
@@ -973,6 +987,10 @@ export class InternalEventDispatcher {
       masterId: hierarchy.masterId,
       brokerId: hierarchy.brokerId,
       subBrokerId: hierarchy.subBrokerId,
+      balance: numBal,
+      availableBalance: numBal,
+      walletBalance: numBal,
+      ledgerBalance: numBal,
     };
 
     this.broadcastRealtimeEvent('fund.transaction_updated', payload.tenantId, enrichedPayload, {
