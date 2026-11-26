@@ -55,7 +55,7 @@ export class PostgresClientMappingRepository {
     const parentId = userData.parent_id || 'master-node-0001';
     const hierarchyPath = userData.hierarchy_path || `root.master_alpha.${userId}`;
     const accountType = userData.account_type || 'demo';
-    const balance = userData.demo_balance !== undefined ? userData.demo_balance : (accountType === 'demo' ? 1000000.0 : 0.0);
+    const balance = accountType === 'demo' ? (userData.demo_balance !== undefined ? userData.demo_balance : 1000000.0) : 0.0;
 
     // 1. Insert or update users table
     const userSql = `
@@ -307,7 +307,7 @@ export class PostgresClientMappingRepository {
     const accountType = userData.account_type || (normUserId.includes('demo') ? 'demo' : 'real');
     const rawBal = (userData as any).initialBalance ?? (userData as any).initial_balance ?? (userData as any).balance ?? (userData as any).available_balance ?? userData.demo_balance;
     const initialBalNum = rawBal !== undefined ? Number(rawBal) : NaN;
-    const balance = !isNaN(initialBalNum) && initialBalNum > 0 ? initialBalNum : (userData.demo_balance !== undefined ? Number(userData.demo_balance) : (accountType === 'demo' ? 1000000.0 : 0.0));
+    const balance = !isNaN(initialBalNum) && initialBalNum >= 0 ? initialBalNum : (accountType === 'demo' ? (userData.demo_balance !== undefined ? Number(userData.demo_balance) : 1000000.0) : 0.0);
 
     const tenants = Array.from(new Set([tId, targetTenantId, 'TNT-001', 'vertex-default']));
 
@@ -652,7 +652,7 @@ export class PostgresClientMappingRepository {
           'wal_' || $1 || '_' || u.user_id,
           $1,
           u.user_id,
-          COALESCE(u.demo_balance, CASE WHEN u.account_type = 'demo' THEN 1000000.00 ELSE 0.00 END),
+          CASE WHEN u.account_type = 'demo' THEN COALESCE(u.demo_balance, 1000000.00) ELSE 0.00 END,
           0,
           0,
           0,
@@ -674,7 +674,7 @@ export class PostgresClientMappingRepository {
           'wal_' || u.tenant_id || '_' || u.user_id,
           u.tenant_id,
           u.user_id,
-          COALESCE(u.demo_balance, CASE WHEN u.account_type = 'demo' THEN 1000000.00 ELSE 0.00 END),
+          CASE WHEN u.account_type = 'demo' THEN COALESCE(u.demo_balance, 1000000.00) ELSE 0.00 END,
           0,
           0,
           0,

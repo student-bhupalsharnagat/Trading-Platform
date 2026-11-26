@@ -528,7 +528,9 @@ async function startServer() {
   app.use('/api/tenant', tenantRoutes);
   app.use('/api/auth', authRoutes);
   app.use('/api/trading', tradingRoutes);
+  app.use('/api/wallet', tradingRoutes);
   app.use('/api/deposit', depositRoutes);
+  app.use('/api', tradingRoutes);
 
   // Catch-all 404 for unmatched /api routes so they return JSON and NEVER fall through to HTML
   app.all('/api/*', (req, res) => {

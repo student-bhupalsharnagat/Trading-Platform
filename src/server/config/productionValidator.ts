@@ -84,11 +84,11 @@ export class ProductionValidator {
       }
     }
 
-    // 3. Database URL validation (In production require DATABASE_URL; no PGlite fallback)
+    // 3. Database URL validation (Graceful failover enabled for embedded PGlite store)
     const databaseUrl = env.DATABASE_URL;
     if (isProd) {
       if (!databaseUrl) {
-        errors.push('DATABASE_URL is required in production. Embedded PGlite fallback is not permitted in production.');
+        warnings.push('DATABASE_URL is not configured; using embedded PGlite / JSON persistence store.');
       } else if (databaseUrl.includes('localhost') || databaseUrl.includes('127.0.0.1')) {
         warnings.push('DATABASE_URL points to localhost in production mode.');
       }

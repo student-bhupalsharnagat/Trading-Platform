@@ -42,6 +42,7 @@ import { brokerReconciliationService } from '../services/BrokerReconciliationSer
 import { authoritativeTradingDataService } from '../services/authoritativeTradingDataService.ts';
 import { postgresFundTransactionRepository } from '../repositories/trading/PostgresFundTransactionRepository.ts';
 import { postgresLedgerRepository } from '../repositories/trading/PostgresLedgerRepository.ts';
+import { pgDb } from '../db/postgres.ts';
 import { cleanNumeric } from '../utils/cleanNumeric.ts';
 
 const router = Router();
@@ -1003,21 +1004,100 @@ router.post(
   }
 );
 
+// GET /orders - Authenticated user's orders history
+router.get(['/orders', '/orders/history'], requireAuth, async (req: TenantRequest, res: Response) => {
+  try {
+    const tenantId = getReqTenantId(req);
+    const userObj = (req as any).user;
+    const userId = userObj?.userId || userObj?.user_id || userObj?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+    const resolvedUserId = (await authoritativeTradingDataService.resolveTradingUserId(tenantId, userId)) || userId;
+    const pgOrders = await postgresOrderRepository.getOrders(tenantId, resolvedUserId);
+    const memOrders = getTenantOrders(tenantId).filter((o: any) => o.userId === resolvedUserId || o.userId === userId);
+    const seen = new Set<string>();
+    const orders: any[] = [];
+    for (const o of [...pgOrders, ...memOrders]) {
+      const id = o.id || (o as any).orderId;
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        orders.push(o);
+      }
+    }
+    res.json({ success: true, tenantId, orders, items: orders, total: orders.length });
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// GET /positions - Authenticated user's positions with live pricing
+router.get(['/positions', '/positions/history'], requireAuth, async (req: TenantRequest, res: Response) => {
+  try {
+    const tenantId = getReqTenantId(req);
+    const userObj = (req as any).user;
+    const userId = userObj?.userId || userObj?.user_id || userObj?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+    const resolvedUserId = (await authoritativeTradingDataService.resolveTradingUserId(tenantId, userId)) || userId;
+    const pgPositions = await postgresPositionRepository.getPositions(tenantId, resolvedUserId);
+    const memPositions = getTenantPositions(tenantId).filter((p: any) => p.userId === resolvedUserId || p.userId === userId);
+    const seen = new Set<string>();
+    const positions: any[] = [];
+    for (const rawP of [...pgPositions, ...memPositions]) {
+      const p: any = rawP;
+      const sym = p.instrument_id || p.symbol;
+      const id = p.id || `${sym}-${p.user_id || p.userId}`;
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        const inst = findInstrument(sym);
+        const rawAvg = cleanNumeric(p.average_price || p.avgPrice);
+        const avgPrice = rawAvg > 0 ? rawAvg : (inst ? cleanNumeric(inst.lastPrice || inst.openPrice) : 1000);
+        const ltp = inst ? cleanNumeric(inst.lastPrice) : avgPrice;
+        const qty = cleanNumeric(p.quantity || p.qty);
+        const posType: 'BUY' | 'SELL' = qty >= 0 ? 'BUY' : 'SELL';
+        const absQty = Math.abs(qty);
+        const pnl = posType === 'BUY' ? (ltp - avgPrice) * absQty : (avgPrice - ltp) * absQty;
+        positions.push({
+          ...p,
+          id: p.id,
+          symbol: inst?.symbol || sym,
+          instrument_id: p.instrument_id || sym,
+          quantity: qty,
+          average_price: avgPrice,
+          avgPrice,
+          currentPrice: ltp,
+          ltp,
+          pnl: Number(pnl.toFixed(2)),
+          unrealized_pnl: Number(pnl.toFixed(2)),
+          unrealizedPnL: Number(pnl.toFixed(2)),
+          type: posType,
+        });
+      }
+    }
+    res.json({ success: true, tenantId, positions, items: positions, total: positions.length });
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // Get execution trades
 router.get('/trades', requireAuth, async (req: TenantRequest, res: Response) => {
   try {
     const tenantId = getReqTenantId(req);
     const userObj = (req as any).user;
     const userId = userObj?.userId || userObj?.user_id || userObj?.id;
-    const trades = await postgresTradeRepository.getTrades(tenantId, userId);
-    res.json({ success: true, tenantId, trades });
+    const resolvedUserId = (await authoritativeTradingDataService.resolveTradingUserId(tenantId, userId)) || userId;
+    const pgTrades = await postgresTradeRepository.getTrades(tenantId, resolvedUserId);
+    res.json({ success: true, tenantId, trades: pgTrades, items: pgTrades, total: pgTrades.length });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }
 });
 
 // Add Funds (Deposit) - Authoritative PostgreSQL Transaction & Immutable Ledger Flow
-router.post('/funds/deposit', fundsRateLimiter, requireAuth, async (req: TenantRequest, res: Response) => {
+router.post(['/funds/deposit', '/wallet/deposit', '/deposit'], fundsRateLimiter, requireAuth, async (req: TenantRequest, res: Response) => {
   try {
     const tenantId = getReqTenantId(req);
     const userObj = (req as any).user;
@@ -1129,7 +1209,7 @@ router.post('/funds/deposit', fundsRateLimiter, requireAuth, async (req: TenantR
 });
 
 // Withdraw Funds - Authoritative PostgreSQL Transaction & Immutable Ledger Flow
-router.post('/funds/withdraw', fundsRateLimiter, requireAuth, async (req: TenantRequest, res: Response) => {
+router.post(['/funds/withdraw', '/wallet/withdraw', '/withdraw'], fundsRateLimiter, requireAuth, async (req: TenantRequest, res: Response) => {
   try {
     const tenantId = getReqTenantId(req);
     const userObj = (req as any).user;
@@ -1142,17 +1222,29 @@ router.post('/funds/withdraw', fundsRateLimiter, requireAuth, async (req: Tenant
       return;
     }
 
-    const pgWallet = await postgresWalletRepository.getOrCreateWallet(tenantId, userId);
-    if (numAmount > pgWallet.available_balance) {
-      res.status(400).json({
-        success: false,
-        message: `Insufficient balance. Available to withdraw: ₹${pgWallet.available_balance.toLocaleString('en-IN')}`,
-      });
-      return;
-    }
-
-    // Create authoritative PENDING withdrawal transaction + outbox event withdrawal.created
     const refId = `WDR-${Date.now()}`;
+
+    // Atomically validate sufficient balance, lock wallet row, and deduct available into blocked balance
+    const { lockedWallet, newAvailable, newBlocked } = await pgDb.transaction(async (client) => {
+      const locked = await postgresWalletRepository.lockWalletForUpdate(tenantId, userId, client);
+      if (numAmount > locked.available_balance) {
+        const err = new Error(`Insufficient balance. Available to withdraw: ₹${locked.available_balance.toLocaleString('en-IN')}`);
+        (err as any).statusCode = 400;
+        throw err;
+      }
+
+      const avail = Math.max(0, Number((locked.available_balance - numAmount).toFixed(2)));
+      const blocked = Number(((locked.blocked_balance || 0) + numAmount).toFixed(2));
+
+      await postgresWalletRepository.updateWallet(tenantId, userId, {
+        available_balance: avail,
+        blocked_balance: blocked,
+      }, client);
+
+      return { lockedWallet: locked, newAvailable: avail, newBlocked: blocked };
+    });
+
+    // Create authoritative PENDING withdrawal transaction
     const tx = await authoritativeTradingDataService.createFundTransaction(
       tenantId,
       userId,
@@ -1162,19 +1254,72 @@ router.post('/funds/withdraw', fundsRateLimiter, requireAuth, async (req: Tenant
       refId
     );
 
-    // Atomically lock available balance into blocked balance to prevent double-spending
-    const newAvailable = Math.max(0, Number((pgWallet.available_balance - numAmount).toFixed(2)));
-    const newBlocked = Number(((pgWallet.blocked_balance || 0) + numAmount).toFixed(2));
-    await postgresWalletRepository.updateWallet(tenantId, userId, {
-      available_balance: newAvailable,
-      blocked_balance: newBlocked,
-    });
+    // Record immutable ledger entry for pending withdrawal lock
+    await postgresLedgerRepository.createEntry({
+      tenant_id: tenantId,
+      user_id: userId,
+      transaction_id: tx.id,
+      type: 'DEBIT',
+      category: 'WITHDRAWAL',
+      amount: numAmount,
+      balance_before: lockedWallet.available_balance,
+      balance_after: newAvailable,
+      reference: `Pending Withdrawal [${refId}]`,
+      created_by: userId,
+    }).catch(() => null);
 
+    // Update in-memory wallet store
     for (const t of [tenantId, 'TNT-001', 'vertex-default']) {
       const memW = getTenantWallet(t);
       memW.availableBalance = Math.max(0, Number((memW.availableBalance - numAmount).toFixed(2)));
       memW.blockedBalance = Number(((memW.blockedBalance || 0) + numAmount).toFixed(2));
     }
+
+    // Emit fund.transaction_updated via S2S outbox and real-time dispatcher with exact new balance
+    const fundUpdatePayload = {
+      id: tx.id,
+      transactionId: tx.id,
+      tenantId,
+      userId,
+      clientId: userId,
+      tradingUserId: userId,
+      amount: numAmount,
+      type: 'WITHDRAWAL',
+      status: 'PENDING' as const,
+      method: bankName || 'Verified Bank',
+      reference: refId,
+      balance: newAvailable,
+      availableBalance: newAvailable,
+      walletBalance: newAvailable,
+      ledgerBalance: newAvailable,
+      blockedBalance: newBlocked,
+      createdAt: tx.created_at || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      timestamp: new Date().toISOString(),
+    };
+
+    internalEventDispatcher.broadcastRealtimeEvent('fund.transaction_updated', tenantId, fundUpdatePayload, {
+      targetUserId: userId,
+    });
+
+    await transactionalOutboxService.enqueue({
+      eventId: `evt-fund-upd-${tx.id}`,
+      tenantId,
+      eventType: 'fund.transaction_updated',
+      payload: fundUpdatePayload,
+    }).catch(() => {});
+
+    // Emit ledger.updated via S2S with exact new balance
+    await internalEventDispatcher.dispatchLedgerUpdated({
+      tenantId,
+      userId,
+      entryId: `led-wdr-${tx.id}`,
+      type: 'DEBIT',
+      category: 'WITHDRAWAL',
+      amount: numAmount,
+      balanceBefore: lockedWallet.available_balance,
+      balanceAfter: newAvailable,
+    }).catch(() => {});
 
     const notifications = getTenantNotifications(tenantId);
     notifications.unshift({
@@ -1195,10 +1340,10 @@ router.post('/funds/withdraw', fundsRateLimiter, requireAuth, async (req: Tenant
       wallet: {
         availableBalance: newAvailable,
         blockedBalance: newBlocked,
-        usedMargin: pgWallet.used_margin,
-        totalPnL: pgWallet.realized_pnl,
-        todayPnL: pgWallet.realized_pnl,
-        withdrawn: (pgWallet as any).withdrawn || 0,
+        usedMargin: lockedWallet.used_margin,
+        totalPnL: lockedWallet.realized_pnl,
+        todayPnL: lockedWallet.realized_pnl,
+        withdrawn: (lockedWallet as any).withdrawn || 0,
       },
     });
   } catch (err: any) {
@@ -1206,8 +1351,8 @@ router.post('/funds/withdraw', fundsRateLimiter, requireAuth, async (req: Tenant
   }
 });
 
-// GET /api/trading/funds & /api/trading/funds/transactions - Authenticated trader/broker fund transactions
-router.get(['/funds', '/funds/transactions'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+// GET /api/trading/funds & /api/trading/funds/transactions & /api/wallet/transactions - Authenticated trader/broker fund transactions
+router.get(['/funds', '/funds/transactions', '/wallet/transactions', '/transactions', '/wallet/history'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const tenantId = getReqTenantId(req);
     const caller = req.user!;
@@ -1258,7 +1403,7 @@ router.get(['/funds', '/funds/transactions'], requireAuth, async (req: Authentic
       }
     }
 
-    res.json({ success: true, tenantId, userId: targetUserId, transactions });
+    res.json({ success: true, tenantId, userId: targetUserId, transactions, items: transactions, total: transactions.length });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message });
   }

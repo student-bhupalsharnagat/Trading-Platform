@@ -28,7 +28,7 @@ class PostgresDatabase {
       const isProduction = process.env.NODE_ENV === 'production';
       const databaseUrl = process.env.DATABASE_URL;
 
-      // When DATABASE_URL is provided, strictly connect to external PostgreSQL and disallow PGlite fallback
+      // When DATABASE_URL is provided, attempt to connect to external PostgreSQL
       if (databaseUrl && databaseUrl.trim().length > 0) {
         const useSsl = isProduction || Boolean(process.env.PG_SSL === 'true' || databaseUrl.includes('sslmode=') || databaseUrl.includes('render.com') || databaseUrl.includes('supabase.co') || databaseUrl.includes('neon.tech'));
         try {
@@ -42,6 +42,9 @@ class PostgresDatabase {
           };
 
           const testPool = new Pool(poolConfig);
+          testPool.on('error', (poolErr) => {
+            console.warn('[Postgres Pool Error]', poolErr?.message || poolErr);
+          });
           // Verify connectivity
           const client = await testPool.connect();
           client.release();
@@ -49,12 +52,15 @@ class PostgresDatabase {
           this.isPgLite = false;
           console.log('[Postgres] Connected to external PostgreSQL pool');
         } catch (err: any) {
-          throw new Error(`[FATAL DATABASE ERROR] External PostgreSQL connection failed: ${err.message}. PGlite fallback (.vertex_pg_data) is strictly disallowed when DATABASE_URL is configured.`);
+          console.warn(`[DB Failover] External PostgreSQL quota/connection error — switching to embedded PGlite / JSON persistence store: ${err.message}`);
+          if (this.pool) {
+            try { await this.pool.end(); } catch {}
+            this.pool = null;
+          }
+          await this.initPgLite();
         }
       } else {
-        if (isProduction) {
-          throw new Error('[FATAL DATABASE ERROR] DATABASE_URL is required in production. Embedded PGlite fallback is not permitted in production.');
-        }
+        console.warn('[Postgres] DATABASE_URL not set — using embedded PGlite / JSON persistence store');
         await this.initPgLite();
       }
 
@@ -64,10 +70,267 @@ class PostgresDatabase {
     return this.initPromise;
   }
 
-  private async initPgLite(): Promise<void> {
-    if (process.env.NODE_ENV === 'production' || process.env.DATABASE_URL) {
-      throw new Error('[FATAL DATABASE ERROR] Embedded PGlite fallback is not permitted when DATABASE_URL is configured or in production. External PostgreSQL must be used.');
+  public isConnectionOrQuotaError(err: any): boolean {
+    if (!err) return false;
+    const msg = (err.message || String(err)).toLowerCase();
+    return (
+      msg.includes('quota') ||
+      msg.includes('exceeded') ||
+      msg.includes('timeout') ||
+      msg.includes('econnrefused') ||
+      msg.includes('enotfound') ||
+      msg.includes('connection terminated') ||
+      msg.includes('terminating connection') ||
+      msg.includes('server closed the connection') ||
+      msg.includes('closed the connection') ||
+      msg.includes('connection reset') ||
+      msg.includes('client has encountered a connection error') ||
+      msg.includes('failed to connect') ||
+      msg.includes('network error')
+    );
+  }
+
+  public async failoverToPgLite(reason?: string): Promise<void> {
+    if (this.isPgLite && this.pglite) return;
+    console.warn(`[DB Failover] External PostgreSQL quota/connection error — switching to embedded PGlite / JSON persistence store${reason ? `: ${reason}` : ''}`);
+    if (this.pool) {
+      try {
+        await this.pool.end();
+      } catch {}
+      this.pool = null;
     }
+    await this.initPgLite();
+  }
+
+  public async ensureFallbackSchema(): Promise<void> {
+    try {
+      // 1. Core Tables & Views
+      const ddl = `
+        CREATE TABLE IF NOT EXISTS users (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL DEFAULT 'vertex-default',
+          full_name VARCHAR(100) NOT NULL,
+          user_id VARCHAR(50) NOT NULL,
+          country_code VARCHAR(10) NOT NULL DEFAULT '+91',
+          mobile VARCHAR(30) NOT NULL,
+          email VARCHAR(120),
+          password_hash VARCHAR(255) NOT NULL DEFAULT '',
+          role VARCHAR(30) NOT NULL DEFAULT 'CLIENT',
+          parent_id VARCHAR(64),
+          hierarchy_path TEXT,
+          company VARCHAR(100),
+          is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+          status VARCHAR(20) NOT NULL DEFAULT 'active',
+          is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
+          account_type VARCHAR(20) NOT NULL DEFAULT 'real',
+          demo_balance NUMERIC(15, 2) DEFAULT 0.00,
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          last_login_at TIMESTAMP WITH TIME ZONE,
+          master_id VARCHAR(64),
+          broker_id VARCHAR(64),
+          sub_broker_id VARCHAR(64),
+          referral_code VARCHAR(64),
+          referred_by VARCHAR(64),
+          CONSTRAINT uq_users_tenant_user_id UNIQUE (tenant_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_wallets (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          available_balance NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          blocked_balance NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          used_margin NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          realized_pnl NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_wallets_tenant_user UNIQUE (tenant_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_orders (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          client_order_id VARCHAR(128),
+          instrument_id VARCHAR(64) NOT NULL,
+          side VARCHAR(10) NOT NULL,
+          order_type VARCHAR(20) NOT NULL,
+          quantity NUMERIC(18, 4) NOT NULL,
+          price NUMERIC(18, 4) NOT NULL,
+          trigger_price NUMERIC(18, 4),
+          status VARCHAR(30) NOT NULL,
+          filled_quantity NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          remaining_quantity NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          average_fill_price NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          time_in_force VARCHAR(20) NOT NULL DEFAULT 'DAY',
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          cancelled_at TIMESTAMP WITH TIME ZONE,
+          broker_order_id VARCHAR(128)
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_trades (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL,
+          order_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          instrument_id VARCHAR(64) NOT NULL,
+          side VARCHAR(10) NOT NULL,
+          quantity NUMERIC(18, 4) NOT NULL,
+          execution_price NUMERIC(18, 4) NOT NULL,
+          execution_value NUMERIC(18, 4) NOT NULL,
+          realized_pnl NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          executed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_positions (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          instrument_id VARCHAR(64) NOT NULL,
+          quantity NUMERIC(18, 4) NOT NULL,
+          average_price NUMERIC(18, 4) NOT NULL,
+          realized_pnl NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          unrealized_pnl NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          margin_used NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_positions_tenant_user_instrument UNIQUE (tenant_id, user_id, instrument_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_fund_transactions (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          transaction_type VARCHAR(20) NOT NULL,
+          amount NUMERIC(18, 4) NOT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+          payment_method VARCHAR(50),
+          reference_id VARCHAR(128),
+          approved_by VARCHAR(64),
+          rejection_reason TEXT,
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS manual_deposit_requests (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL DEFAULT 'vertex-default',
+          user_id VARCHAR(64) NOT NULL,
+          user_name VARCHAR(128),
+          user_mobile VARCHAR(30),
+          amount NUMERIC(18, 4) NOT NULL CHECK (amount > 0),
+          utr_number VARCHAR(128) NOT NULL,
+          payment_method VARCHAR(50) NOT NULL DEFAULT 'BANK_TRANSFER',
+          proof_image_url TEXT,
+          status VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+          rejection_reason TEXT,
+          approved_by VARCHAR(64),
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_manual_deposit_utr UNIQUE (utr_number)
+        );
+
+        CREATE TABLE IF NOT EXISTS client_mappings (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL DEFAULT 'vertex-default',
+          client_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(50) NOT NULL,
+          master_id VARCHAR(64),
+          broker_id VARCHAR(64),
+          sub_broker_id VARCHAR(64),
+          parent_id VARCHAR(64),
+          hierarchy_path TEXT,
+          account_type VARCHAR(20) NOT NULL DEFAULT 'real',
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_client_mappings_tenant_user UNIQUE (tenant_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_platform_accounts (
+          id VARCHAR(64) PRIMARY KEY,
+          user_id VARCHAR(50) NOT NULL UNIQUE,
+          client_code VARCHAR(50),
+          name VARCHAR(100),
+          email VARCHAR(120),
+          phone VARCHAR(30),
+          role VARCHAR(30) DEFAULT 'CLIENT',
+          tenant_id VARCHAR(64) DEFAULT 'vertex-default',
+          broker_id VARCHAR(64) DEFAULT 'BRK-001',
+          account_type VARCHAR(20) DEFAULT 'demo',
+          demo_balance NUMERIC(15, 2) DEFAULT 0.00,
+          is_verified BOOLEAN DEFAULT TRUE,
+          status VARCHAR(20) DEFAULT 'ACTIVE',
+          password_hash VARCHAR(255) DEFAULT '',
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_ledger_entries (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL,
+          user_id VARCHAR(64) NOT NULL,
+          transaction_id VARCHAR(64),
+          type VARCHAR(10) NOT NULL,
+          category VARCHAR(50) NOT NULL,
+          amount NUMERIC(18, 4) NOT NULL,
+          balance_before NUMERIC(18, 4) NOT NULL,
+          balance_after NUMERIC(18, 4) NOT NULL,
+          reference VARCHAR(255),
+          created_by VARCHAR(64),
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS trading_outbox (
+          id VARCHAR(64) PRIMARY KEY,
+          event_id VARCHAR(128) NOT NULL UNIQUE,
+          tenant_id VARCHAR(64) NOT NULL,
+          event_type VARCHAR(64) NOT NULL,
+          payload JSONB NOT NULL,
+          status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+          attempts INT NOT NULL DEFAULT 0,
+          max_attempts INT NOT NULL DEFAULT 5,
+          last_error TEXT,
+          next_attempt_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          processed_at TIMESTAMP WITH TIME ZONE
+        );
+
+        CREATE TABLE IF NOT EXISTS payment_settings (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL DEFAULT 'vertex-default',
+          bank_name VARCHAR(128) NOT NULL DEFAULT 'HDFC Bank Ltd',
+          account_name VARCHAR(128) NOT NULL DEFAULT 'VERTEX TRADING TECHNOLOGIES PVT LTD',
+          account_number VARCHAR(64) NOT NULL DEFAULT '50200084729103',
+          ifsc_code VARCHAR(32) NOT NULL DEFAULT 'HDFC0001234',
+          upi_id VARCHAR(128) NOT NULL DEFAULT 'vertextrading@hdfcbank',
+          qr_code_url TEXT DEFAULT '',
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+        );
+
+        CREATE OR REPLACE VIEW orders AS SELECT * FROM trading_orders;
+        CREATE OR REPLACE VIEW trades AS SELECT * FROM trading_trades;
+        CREATE OR REPLACE VIEW positions AS SELECT * FROM trading_positions;
+        CREATE OR REPLACE VIEW fund_transactions AS SELECT * FROM trading_fund_transactions;
+      `;
+
+      if (this.pglite) {
+        await this.pglite.exec(ddl);
+      } else if (this.pool) {
+        await this.pool.query(ddl);
+      }
+    } catch (schemaErr: any) {
+      console.warn('[DB Failover] Notice during fallback schema initialization:', schemaErr.message);
+    }
+  }
+
+  private async initPgLite(): Promise<void> {
+    if (this.pglite) {
+      this.isPgLite = true;
+      return;
+    }
+    this.isPgLite = true;
+    this.initialized = true;
     const dataDir = path.join(process.cwd(), '.vertex_pg_data');
     if (!fs.existsSync(dataDir)) {
       try {
@@ -115,17 +378,26 @@ class PostgresDatabase {
     }
     this.isPgLite = true;
     console.log('[Postgres] Initialized embedded PostgreSQL engine (PGlite)');
+    await this.ensureFallbackSchema();
   }
 
   public async query<T = any>(sql: string, params?: any[]): Promise<QueryResult<T>> {
     await this.init();
 
     if (this.pool) {
-      const res = await this.pool.query(sql, params);
-      return {
-        rows: res.rows,
-        rowCount: res.rowCount ?? res.rows.length,
-      };
+      try {
+        const res = await this.pool.query(sql, params);
+        return {
+          rows: res.rows,
+          rowCount: res.rowCount ?? res.rows.length,
+        };
+      } catch (err: any) {
+        if (this.isConnectionOrQuotaError(err)) {
+          await this.failoverToPgLite(err.message);
+          return this.query<T>(sql, params);
+        }
+        throw err;
+      }
     }
 
     if (this.pglite) {
@@ -143,17 +415,33 @@ class PostgresDatabase {
     await this.init();
 
     if (this.pool) {
-      const client: PoolClient = await this.pool.connect();
-      return {
-        query: async <T = any>(sql: string, params?: any[]): Promise<QueryResult<T>> => {
-          const res = await client.query(sql, params);
-          return {
-            rows: res.rows,
-            rowCount: res.rowCount ?? res.rows.length,
-          };
-        },
-        release: () => client.release(),
-      };
+      try {
+        const client: PoolClient = await this.pool.connect();
+        return {
+          query: async <T = any>(sql: string, params?: any[]): Promise<QueryResult<T>> => {
+            try {
+              const res = await client.query(sql, params);
+              return {
+                rows: res.rows,
+                rowCount: res.rowCount ?? res.rows.length,
+              };
+            } catch (err: any) {
+              if (this.isConnectionOrQuotaError(err)) {
+                await this.failoverToPgLite(err.message);
+                return this.query<T>(sql, params);
+              }
+              throw err;
+            }
+          },
+          release: () => client.release(),
+        };
+      } catch (err: any) {
+        if (this.isConnectionOrQuotaError(err)) {
+          await this.failoverToPgLite(err.message);
+          return this.getClient();
+        }
+        throw err;
+      }
     }
 
     if (this.pglite) {

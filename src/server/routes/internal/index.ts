@@ -858,9 +858,12 @@ router.post(
         address,
         commissionRate,
         demoBalance,
+        accountType,
+        account_type,
       } = req.body || {};
       const mobile = req.body?.mobile || '9876543210';
       const clientEmail = email || (userId ? `${userId.trim().toLowerCase()}@client.com` : undefined);
+      const accType = accountType || account_type || (String(userId || '').toLowerCase().includes('demo') ? 'demo' : 'real');
 
       if (!userId || !fullName) {
         res.status(400).json({
@@ -913,7 +916,7 @@ router.post(
         company,
         address,
         commissionRate,
-        demoBalance: demoBalance !== undefined ? demoBalance : 1000000.0,
+        demoBalance: demoBalance !== undefined ? demoBalance : (accType === 'demo' ? 1000000.0 : 0.0),
         tenantId,
         isVerified: true,
         status: 'active',
@@ -921,10 +924,12 @@ router.post(
 
       // Ensure wallet exists in PostgreSQL
       try {
+        const isDemo = newUser.account_type === 'demo' || newUser.user_id.toLowerCase().includes('demo');
+        const initBal = isDemo ? (newUser.demo_balance || 1000000.0) : 0.0;
         await postgresWalletRepository.getOrCreateWallet(
           tenantId,
           newUser.user_id,
-          newUser.demo_balance || 1000000.0
+          initBal
         );
       } catch {
         // Wallet may already exist or embedded pglite

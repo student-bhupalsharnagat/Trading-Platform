@@ -1304,10 +1304,12 @@ export class AuthoritativeTradingDataService {
       }
     }
     if (!wallet) {
+      const isDemo = user.account_type === 'demo' || user.user_id.toLowerCase().includes('demo');
+      const initialBal = isDemo ? (user.demo_balance !== undefined ? Number(user.demo_balance) : 1000000.0) : 0.0;
       wallet = await postgresWalletRepository.getOrCreateWallet(
         tenantId,
         resolvedUserId,
-        user.demo_balance !== undefined ? Number(user.demo_balance) : 0.0
+        initialBal
       );
     }
 
@@ -2188,7 +2190,7 @@ export class AuthoritativeTradingDataService {
           COALESCE(cm.master_id, u.master_id, u.parent_id) as cm_master_id,
           COALESCE(cm.broker_id, u.broker_id) as cm_broker_id,
           COALESCE(cm.sub_broker_id, u.sub_broker_id) as cm_sub_broker_id,
-          COALESCE(w.available_balance, u.demo_balance, 0.00) as available_balance,
+          COALESCE(w.available_balance, CASE WHEN u.account_type = 'demo' THEN COALESCE(u.demo_balance, 1000000.00) ELSE 0.00 END) as available_balance,
           COALESCE(w.blocked_balance, 0) as blocked_balance,
           COALESCE(w.used_margin, 0) as used_margin,
           COALESCE(w.realized_pnl, 0) as realized_pnl,
@@ -2405,8 +2407,13 @@ export class AuthoritativeTradingDataService {
     }
 
     const pagedClients = clients.slice(offset, offset + limit).map((c) => {
+      const isDemo = c.account_type === 'demo' || c.user_id.toLowerCase().includes('demo');
       const memWallet = getTenantWallet(cleanTenant);
-      const availBal = (c as any).balance !== undefined ? Number((c as any).balance) : (c.demo_balance !== undefined ? Number(c.demo_balance) : (memWallet ? Number(memWallet.availableBalance || 0) : 0));
+      const availBal = (c as any).available_balance !== undefined
+        ? Number((c as any).available_balance)
+        : ((c as any).balance !== undefined
+          ? Number((c as any).balance)
+          : (isDemo ? Number(c.demo_balance ?? 1000000) : 0));
       const blockedBal = 0;
       const usedMargin = 0;
       const cUid = String(c.user_id || '').toLowerCase();
@@ -3237,7 +3244,8 @@ export class AuthoritativeTradingDataService {
           const uId = rawAccount.trading_user_id || rawAccount.identity?.user_id || options.userId;
           const userObj = db.findUserByUserId(uId) || db.findUserById(uId);
           const hLinks = this.resolveHierarchyLinks(userObj || rawAccount);
-          const availBal = Number(rawAccount.account?.wallet_available_balance ?? rawAccount.account?.balance ?? 0);
+          const isDemo = (userObj as any)?.account_type === 'demo' || uId.toLowerCase().includes('demo');
+          const availBal = Number(rawAccount.account?.wallet_available_balance ?? rawAccount.account?.balance ?? (isDemo ? 1000000 : 0));
           const usedMargin = Number(rawAccount.account?.used_margin ?? 0);
           const unrealizedPnL = Number(rawAccount.account?.unrealized_pnl ?? 0);
           const totalEquity = Number(rawAccount.account?.equity ?? (availBal + unrealizedPnL));

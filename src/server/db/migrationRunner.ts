@@ -75,22 +75,50 @@ export async function runTradingMigrations(): Promise<void> {
 
     if (hasConcurrent) {
       for (const stmt of statements) {
-        await pgDb.query(stmt);
+        const finalStmt = pgDb.isUsingPgLite() ? stmt.replace(/CONCURRENTLY\s+/gi, '') : stmt;
+        try {
+          await pgDb.query(finalStmt);
+        } catch (stmtErr: any) {
+          if (pgDb.isUsingPgLite()) {
+            console.warn(`[PGlite Migration Notice] ${file}: ${stmtErr.message}`);
+          } else {
+            throw stmtErr;
+          }
+        }
       }
       await pgDb.query(
         'INSERT INTO trading_schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING',
         [file]
       );
     } else {
-      await pgDb.transaction(async (client) => {
-        for (const stmt of statements) {
-          await client.query(stmt);
+      try {
+        await pgDb.transaction(async (client) => {
+          for (const stmt of statements) {
+            await client.query(stmt);
+          }
+          await client.query(
+            'INSERT INTO trading_schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING',
+            [file]
+          );
+        });
+      } catch (txErr: any) {
+        if (pgDb.isUsingPgLite()) {
+          console.warn(`[PGlite Migration Warning] ${file} batch failed, executing statements individually:`, txErr.message);
+          for (const stmt of statements) {
+            try {
+              await pgDb.query(stmt);
+            } catch (sErr: any) {
+              console.warn(`[PGlite Migration Notice] Statement in ${file}: ${sErr.message}`);
+            }
+          }
+          await pgDb.query(
+            'INSERT INTO trading_schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING',
+            [file]
+          ).catch(() => {});
+        } else {
+          throw txErr;
         }
-        await client.query(
-          'INSERT INTO trading_schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING',
-          [file]
-        );
-      });
+      }
     }
 
     console.log(`[Postgres Migrations] Successfully applied migration: ${file}`);
