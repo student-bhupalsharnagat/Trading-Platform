@@ -550,9 +550,9 @@ router.post(
         normalizedProduct = 'HOLDING';
       }
 
-      const execPrice = (price !== undefined && price !== 'Market')
+      const execPrice = (price !== undefined && price !== null && price !== '' && price !== 'Market')
         ? Number(price)
-        : (orderPrice !== undefined && orderPrice !== 'Market'
+        : (orderPrice !== undefined && orderPrice !== null && orderPrice !== '' && orderPrice !== 'Market'
             ? Number(orderPrice)
             : (orderType === 'LIMIT' && limitPrice ? Number(limitPrice) : inst.lastPrice));
 
@@ -1223,10 +1223,12 @@ router.post(['/funds/withdraw', '/wallet/withdraw', '/withdraw'], fundsRateLimit
     }
 
     const refId = `WDR-${Date.now()}`;
+    const resolvedUserId = await authoritativeTradingDataService.resolveTradingUserId(tenantId, userId).catch(() => userId);
+    const txId = `tx-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
 
-    // Atomically validate sufficient balance, lock wallet row, and deduct available into blocked balance
-    const { lockedWallet, newAvailable, newBlocked } = await pgDb.transaction(async (client) => {
-      const locked = await postgresWalletRepository.lockWalletForUpdate(tenantId, userId, client);
+    // Atomically validate balance, lock wallet, debit available into blocked, create tx + ledger + outbox
+    const { lockedWallet, newAvailable, newBlocked, tx, fundUpdatePayload, ledgerPayload } = await pgDb.transaction(async (client) => {
+      const locked = await postgresWalletRepository.lockWalletForUpdate(tenantId, resolvedUserId, client);
       if (numAmount > locked.available_balance) {
         const err = new Error(`Insufficient balance. Available to withdraw: ₹${locked.available_balance.toLocaleString('en-IN')}`);
         (err as any).statusCode = 400;
@@ -1236,37 +1238,113 @@ router.post(['/funds/withdraw', '/wallet/withdraw', '/withdraw'], fundsRateLimit
       const avail = Math.max(0, Number((locked.available_balance - numAmount).toFixed(2)));
       const blocked = Number(((locked.blocked_balance || 0) + numAmount).toFixed(2));
 
-      await postgresWalletRepository.updateWallet(tenantId, userId, {
+      await postgresWalletRepository.updateWallet(tenantId, resolvedUserId, {
         available_balance: avail,
         blocked_balance: blocked,
       }, client);
 
-      return { lockedWallet: locked, newAvailable: avail, newBlocked: blocked };
+      const createdTx = await postgresFundTransactionRepository.create({
+        id: txId,
+        tenant_id: tenantId,
+        user_id: resolvedUserId,
+        transaction_type: 'WITHDRAWAL',
+        amount: numAmount,
+        status: 'PENDING',
+        payment_method: bankName || 'Verified Bank',
+        reference_id: refId,
+      }, client);
+
+      await postgresLedgerRepository.createEntry({
+        tenant_id: tenantId,
+        user_id: resolvedUserId,
+        transaction_id: createdTx.id,
+        type: 'DEBIT',
+        category: 'WITHDRAWAL',
+        amount: numAmount,
+        balance_before: locked.available_balance,
+        balance_after: avail,
+        reference: `Pending Withdrawal [${refId}]`,
+        created_by: resolvedUserId,
+      }, client);
+
+      const hLinks = authoritativeTradingDataService.resolveHierarchyLinks({ user_id: resolvedUserId });
+      const nowIso = new Date().toISOString();
+      const payload = {
+        id: createdTx.id,
+        transactionId: createdTx.id,
+        clientCode: resolvedUserId.toUpperCase(),
+        tenantId,
+        masterId: hLinks.masterId,
+        brokerId: hLinks.brokerId,
+        subBrokerId: hLinks.subBrokerId,
+        userId: resolvedUserId,
+        clientId: resolvedUserId,
+        tradingUserId: resolvedUserId,
+        amount: numAmount,
+        type: 'WITHDRAWAL' as const,
+        status: 'PENDING' as const,
+        method: bankName || 'Verified Bank',
+        paymentMethod: bankName || 'Verified Bank',
+        reference: refId,
+        referenceId: refId,
+        balanceBefore: locked.available_balance,
+        balanceAfter: avail,
+        balance: avail,
+        availableBalance: avail,
+        walletBalance: avail,
+        ledgerBalance: avail,
+        blockedBalance: blocked,
+        createdAt: createdTx.created_at || nowIso,
+        updatedAt: nowIso,
+        timestamp: nowIso,
+      };
+
+      await transactionalOutboxService.enqueue({
+        eventId: `evt-fund-${createdTx.id}`,
+        tenantId,
+        eventType: 'withdrawal.created',
+        payload,
+      }, client);
+
+      await transactionalOutboxService.enqueue({
+        eventId: `evt-fund-upd-${createdTx.id}`,
+        tenantId,
+        eventType: 'fund.transaction_updated',
+        payload,
+      }, client);
+
+      const lPayload = {
+        tenantId,
+        userId: resolvedUserId,
+        clientId: resolvedUserId,
+        entryId: `led-wdr-${createdTx.id}`,
+        transactionId: createdTx.id,
+        type: 'DEBIT' as const,
+        category: 'WITHDRAWAL',
+        amount: numAmount,
+        balanceBefore: locked.available_balance,
+        balanceAfter: avail,
+        balance: avail,
+        availableBalance: avail,
+        walletBalance: avail,
+        ledgerBalance: avail,
+        reference: `Pending Withdrawal [${refId}]`,
+        createdBy: resolvedUserId,
+        masterId: hLinks.masterId,
+        brokerId: hLinks.brokerId,
+        subBrokerId: hLinks.subBrokerId,
+        updatedAt: nowIso,
+      };
+
+      return {
+        lockedWallet: locked,
+        newAvailable: avail,
+        newBlocked: blocked,
+        tx: createdTx,
+        fundUpdatePayload: payload,
+        ledgerPayload: lPayload,
+      };
     });
-
-    // Create authoritative PENDING withdrawal transaction
-    const tx = await authoritativeTradingDataService.createFundTransaction(
-      tenantId,
-      userId,
-      'WITHDRAWAL',
-      numAmount,
-      bankName || 'Verified Bank',
-      refId
-    );
-
-    // Record immutable ledger entry for pending withdrawal lock
-    await postgresLedgerRepository.createEntry({
-      tenant_id: tenantId,
-      user_id: userId,
-      transaction_id: tx.id,
-      type: 'DEBIT',
-      category: 'WITHDRAWAL',
-      amount: numAmount,
-      balance_before: lockedWallet.available_balance,
-      balance_after: newAvailable,
-      reference: `Pending Withdrawal [${refId}]`,
-      created_by: userId,
-    }).catch(() => null);
 
     // Update in-memory wallet store
     for (const t of [tenantId, 'TNT-001', 'vertex-default']) {
@@ -1275,51 +1353,9 @@ router.post(['/funds/withdraw', '/wallet/withdraw', '/withdraw'], fundsRateLimit
       memW.blockedBalance = Number(((memW.blockedBalance || 0) + numAmount).toFixed(2));
     }
 
-    // Emit fund.transaction_updated via S2S outbox and real-time dispatcher with exact new balance
-    const fundUpdatePayload = {
-      id: tx.id,
-      transactionId: tx.id,
-      tenantId,
-      userId,
-      clientId: userId,
-      tradingUserId: userId,
-      amount: numAmount,
-      type: 'WITHDRAWAL',
-      status: 'PENDING' as const,
-      method: bankName || 'Verified Bank',
-      reference: refId,
-      balance: newAvailable,
-      availableBalance: newAvailable,
-      walletBalance: newAvailable,
-      ledgerBalance: newAvailable,
-      blockedBalance: newBlocked,
-      createdAt: tx.created_at || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      timestamp: new Date().toISOString(),
-    };
-
-    internalEventDispatcher.broadcastRealtimeEvent('fund.transaction_updated', tenantId, fundUpdatePayload, {
-      targetUserId: userId,
-    });
-
-    await transactionalOutboxService.enqueue({
-      eventId: `evt-fund-upd-${tx.id}`,
-      tenantId,
-      eventType: 'fund.transaction_updated',
-      payload: fundUpdatePayload,
-    }).catch(() => {});
-
-    // Emit ledger.updated via S2S with exact new balance
-    await internalEventDispatcher.dispatchLedgerUpdated({
-      tenantId,
-      userId,
-      entryId: `led-wdr-${tx.id}`,
-      type: 'DEBIT',
-      category: 'WITHDRAWAL',
-      amount: numAmount,
-      balanceBefore: lockedWallet.available_balance,
-      balanceAfter: newAvailable,
-    }).catch(() => {});
+    // Async S2S & real-time WS/SSE broadcasts carrying exact post-transaction availableBalance
+    internalEventDispatcher.dispatchFundTransaction('withdrawal.created', fundUpdatePayload).catch(() => {});
+    internalEventDispatcher.dispatchLedgerUpdated(ledgerPayload).catch(() => {});
 
     const notifications = getTenantNotifications(tenantId);
     notifications.unshift({

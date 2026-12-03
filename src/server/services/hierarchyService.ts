@@ -1098,8 +1098,9 @@ export class HierarchyService {
       role = 'CLIENT';
       const bId = node.broker_id || node.brokerId;
       const sbId = node.sub_broker_id || node.subBrokerId;
-      parentId = sbId || bId || 'broker-node-0001';
-      hierarchyPath = `root.master_alpha.${bId || 'broker_metro'}${sbId ? `.${sbId}` : ''}.${userId}`;
+      const mId = node.master_id || node.masterId;
+      parentId = sbId || bId || mId || 'broker-node-0001';
+      hierarchyPath = `root.${mId || 'master_alpha'}.${bId || 'broker_metro'}${sbId ? `.${sbId}` : ''}.${userId}`;
     }
 
     // Upsert in in-memory repository
@@ -1177,11 +1178,7 @@ export class HierarchyService {
       created_at: (existing as any).created_at || new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
-    if (db.findUserByUserIdOrMobile(existing.user_id) || db.findUserByUserIdOrMobile(existing.id)) {
-      db.updateUser(existing.id, userForDb);
-    } else {
-      db.addUser(userForDb);
-    }
+    db.upsertUser(userForDb);
 
     // Persist to Postgres
     existing.demo_balance = initialBalance > 0 ? initialBalance : (existing.demo_balance ?? 0.0);
@@ -1244,9 +1241,9 @@ export class HierarchyService {
 
       await pgDb.query(`
         INSERT INTO client_mappings (
-          id, tenant_id, client_id, user_id, master_id, broker_id, sub_broker_id, parent_id, hierarchy_path, referral_code, account_type, status, created_at, updated_at
+          id, tenant_id, client_id, user_id, master_id, broker_id, sub_broker_id, parent_id, hierarchy_path, referral_code, commission_share, account_type, status, created_at, updated_at
         ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW()
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW()
         )
         ON CONFLICT (tenant_id, user_id) DO UPDATE SET
           master_id = EXCLUDED.master_id,
@@ -1269,6 +1266,7 @@ export class HierarchyService {
         parentId,
         hierarchyPath,
         referralCode || null,
+        commissionRate || 0,
         'real',
         status,
       ]).catch(() => {});

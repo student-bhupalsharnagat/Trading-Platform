@@ -42,6 +42,9 @@ export function cleanBaseAdminUrl(rawUrl?: string): string {
 export class CentralAdminEventClient {
   private baseUrl: string;
   private fallbackUrl: string;
+  private userPanelUrl: string;
+  private userPanelFallbackUrl: string;
+  private hasCustomBaseUrl: boolean;
   private secret: string;
   private timeoutMs: number;
   private maxRetries: number;
@@ -50,6 +53,7 @@ export class CentralAdminEventClient {
   constructor(options: CentralAdminEventClientOptions = {}) {
     const isProduction = process.env.NODE_ENV === 'production';
     const config = getInternalAuthConfig();
+    this.hasCustomBaseUrl = Boolean(options.baseUrl || options.endpointUrl);
 
     const publicAdminUrl =
       process.env.CENTRAL_ADMIN_BASE_URL ||
@@ -61,6 +65,16 @@ export class CentralAdminEventClient {
       options.endpointUrl ||
       process.env.CENTRAL_ADMIN_INTERNAL_URL ||
       resolveInternalRenderUrl(publicAdminUrl);
+
+    const publicUserPanel =
+      process.env.USER_PANEL_URL ||
+      process.env.USER_PANEL_BASE_URL ||
+      'https://user-panel-dashbord-ofrt.onrender.com';
+    const candidateUserPanel =
+      process.env.USER_PANEL_INTERNAL_URL ||
+      resolveInternalRenderUrl(publicUserPanel);
+    this.userPanelUrl = cleanBaseAdminUrl(candidateUserPanel);
+    this.userPanelFallbackUrl = cleanBaseAdminUrl(publicUserPanel);
 
     if (isProduction) {
       const tradingPlatformUrl = process.env.TRADING_PLATFORM_BASE_URL || process.env.TRADING_PLATFORM_URL;
@@ -101,6 +115,7 @@ export class CentralAdminEventClient {
         throw new Error('[SECURITY ERROR] CentralAdminEventClient base URL cannot point to localhost or TRADING_PLATFORM_BASE_URL in production.');
       }
     }
+    this.hasCustomBaseUrl = true;
     this.baseUrl = cleanBaseAdminUrl(url);
   }
 
@@ -137,7 +152,57 @@ export class CentralAdminEventClient {
   }
 
   /**
-   * Sends an authenticated internal event to Central Admin.
+   * Non-blocking async mirror to User-Panel-Dashbord so B2B partners receive live
+   * trade, position, ledger, and fund transaction updates via S2S alongside Admin-Dashbord.
+   */
+  private async mirrorToUserPanel(event: InternalEvent, path: string): Promise<void> {
+    if (process.env.DISABLE_OUTBOUND_S2S === 'true') return;
+    if (this.hasCustomBaseUrl && !process.env.USER_PANEL_URL && !process.env.USER_PANEL_INTERNAL_URL) return;
+    const mirrorEvents = new Set([
+      'trade.executed',
+      'position.updated',
+      'ledger.updated',
+      'fund.transaction_updated',
+      'wallet.updated',
+      'deposit.created',
+      'deposit.approved',
+      'deposit.rejected',
+      'withdrawal.created',
+      'withdrawal.approved',
+      'withdrawal.rejected',
+      'client.registered',
+      'client.activated',
+    ]);
+    if (!mirrorEvents.has(event.eventType)) return;
+
+    const dynamicPublic = (process.env.USER_PANEL_URL || process.env.USER_PANEL_BASE_URL || this.userPanelFallbackUrl).replace(/\/+$/, '');
+    const dynamicInternal = (process.env.USER_PANEL_INTERNAL_URL || process.env.USER_PANEL_URL || this.userPanelUrl).replace(/\/+$/, '');
+    const urls = Array.from(new Set([dynamicInternal, dynamicPublic].filter(Boolean)));
+    const headers = generateInternalHeaders({
+      secret: this.secret,
+      tenantId: event.tenantId,
+      method: 'POST',
+      path,
+      body: event,
+    });
+    for (const targetBase of urls) {
+      if (!targetBase || targetBase === cleanBaseAdminUrl(this.baseUrl)) continue;
+      try {
+        const res = await fetch(`${targetBase}${path.startsWith('/') ? path : '/' + path}`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify(event),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) return;
+      } catch {
+        // Non-blocking fallback to public URL
+      }
+    }
+  }
+
+  /**
+   * Sends an authenticated internal event to Central Admin (and mirrors non-blocking to User-Panel-Dashbord).
    * Uses exponential backoff retry for idempotent webhook events.
    */
   public async sendEvent(event: InternalEvent, retryCount = 0): Promise<WebhookDeliveryResult> {
@@ -145,6 +210,10 @@ export class CentralAdminEventClient {
     const path = this.getEndpointPath(event.eventType);
     const url = `${cleanBase}${path.startsWith('/') ? path : '/' + path}`;
     const method = 'POST';
+
+    if (retryCount === 0 && process.env.NODE_ENV !== 'test') {
+      void this.mirrorToUserPanel(event, path).catch(() => {});
+    }
 
     const headers = generateInternalHeaders({
       secret: this.secret,

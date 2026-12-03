@@ -176,7 +176,43 @@ class DatabaseService {
     );
     if (!existing) {
       this.state.users.push(user);
+      this.save();
     }
+  }
+
+  public upsertUser(user: UserRecord): UserRecord {
+    const cleanEmail = user.email ? user.email.trim().toLowerCase() : undefined;
+    const cleanUserId = user.user_id ? user.user_id.trim().toLowerCase() : '';
+    const idx = this.state.users.findIndex(
+      (u) =>
+        u.id === user.id ||
+        (cleanUserId && u.user_id && u.user_id.trim().toLowerCase() === cleanUserId) ||
+        (cleanEmail && u.email && u.email.trim().toLowerCase() === cleanEmail)
+    );
+    if (idx === -1) {
+      const created: UserRecord = { ...user, email: cleanEmail || user.email };
+      this.state.users.push(created);
+      this.save();
+      return created;
+    }
+    const existing = this.state.users[idx];
+    const merged: UserRecord = {
+      ...existing,
+      ...user,
+      id: existing.id || user.id,
+      user_id: existing.user_id || user.user_id,
+      email: cleanEmail || existing.email,
+      password_hash: user.password_hash ? user.password_hash : existing.password_hash,
+      mobile: user.mobile || existing.mobile,
+      phone_e164: user.phone_e164 || existing.phone_e164,
+      master_id: user.master_id !== undefined ? user.master_id : existing.master_id,
+      broker_id: user.broker_id !== undefined ? user.broker_id : existing.broker_id,
+      sub_broker_id: user.sub_broker_id !== undefined ? user.sub_broker_id : existing.sub_broker_id,
+      updated_at: new Date().toISOString(),
+    };
+    this.state.users[idx] = merged;
+    this.save();
+    return merged;
   }
 
   public async syncUsersFromPostgres(): Promise<void> {
@@ -325,8 +361,8 @@ class DatabaseService {
       if (u.user_id && u.user_id.toLowerCase() === normalized) return true;
       if (u.id && u.id.toLowerCase() === normalized) return true;
       if ((u as any).client_code && String((u as any).client_code).toLowerCase() === normalized) return true;
-      if (u.email && u.email.toLowerCase() === normalized) return true;
-      if (u.phone_e164 && u.phone_e164 === trimmed) return true;
+      if (u.email && u.email.trim().toLowerCase() === normalized) return true;
+      if (u.phone_e164 && u.phone_e164.trim() === trimmed) return true;
       if (cleanDigits.length >= 7 && u.mobile && u.mobile.replace(/\D/g, '').endsWith(cleanDigits.slice(-10))) {
         return true;
       }

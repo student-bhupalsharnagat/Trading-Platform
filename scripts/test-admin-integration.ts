@@ -8,6 +8,11 @@
  * 5. Customer Deposit & Withdrawal -> PostgreSQL flow + admin events (deposit.created, deposit.approved, withdrawal.created)
  */
 
+import express from 'express';
+import http from 'http';
+import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
+import cookieParser from 'cookie-parser';
 import { db } from '../src/server/db/database.ts';
 import { authService } from '../src/server/services/authService.ts';
 import { tradingExecutionService } from '../src/server/services/TradingExecutionService.ts';
@@ -17,7 +22,12 @@ import { postgresPositionRepository } from '../src/server/repositories/trading/P
 import { postgresTradeRepository } from '../src/server/repositories/trading/PostgresTradeRepository.ts';
 import { postgresOrderRepository } from '../src/server/repositories/trading/PostgresOrderRepository.ts';
 import { internalEventDispatcher } from '../src/server/events/InternalEventDispatcher.ts';
+import { centralAdminEventClient } from '../src/server/events/CentralAdminEventClient.ts';
 import { transactionalOutboxService } from '../src/server/services/TransactionalOutboxService.ts';
+import { resolveTenantMiddleware } from '../src/server/middleware/tenantMiddleware.ts';
+import { errorHandler } from '../src/server/middleware/errorMiddleware.ts';
+import authRoutes from '../src/server/routes/authRoutes.ts';
+import tradingRoutes from '../src/server/routes/tradingRoutes.ts';
 import { pgDb } from '../src/server/db/postgres.ts';
 import { runMigrations } from '../src/server/db/migrationRunner.ts';
 
@@ -196,6 +206,290 @@ async function runTests() {
   await authoritativeTradingDataService.processFundTransaction(tenantId, withdrawTx2.id, 'APPROVE', 'ADMIN_USER');
   const withApprovedEvent = queue.getPending().find((e) => e.eventType === 'withdrawal.approved' && e.payload?.transactionId === withdrawTx2.id);
   assert(Boolean(withApprovedEvent), 'withdrawal.approved event enqueued for Central Admin');
+
+  // -----------------------------------------------------------------
+  // 6. Startup Export Reconciliation, HTTP Register/Login, JIT & S2S Dual Delivery
+  // -----------------------------------------------------------------
+  console.log('\n--- TEST 6: Startup Reconciliation + Register/Login + JIT + Live Orders/Wallet + S2S ---');
+
+  const adminS2SEvents: Array<{ path: string; body: any }> = [];
+  const userPanelS2SEvents: Array<{ path: string; body: any }> = [];
+  const reconEmail = `recon_${Date.now()}@Example.COM`;
+  const reconUserId = `recon_u_${Date.now()}`;
+  const reconPhone = `+9198${Math.floor(10000000 + Math.random() * 89999999)}`;
+  const reconPass = 'ReconPass@2026';
+  const reconHash = await bcrypt.hash(reconPass, 10);
+
+  const jitEmail = `jit_${Date.now()}@example.com`;
+  const jitUserId = `jit_u_${Date.now()}`;
+  const jitPhone = `+9197${Math.floor(10000000 + Math.random() * 89999999)}`;
+  const jitPass = 'JitRecover@2026';
+  const jitHash = await bcrypt.hash(jitPass, 10);
+
+  const mockAdminApp = express();
+  mockAdminApp.use(express.json());
+  mockAdminApp.get('/api/internal/v1/auth/export-clients', (req, res) => {
+    const sig = req.headers['x-internal-signature'];
+    if (!sig) return res.status(401).json({ success: false });
+    const limit = Number(req.query.limit || 200);
+    const offset = Number(req.query.offset || 0);
+    if (offset === 0) {
+      return res.json({
+        success: true,
+        clients: [
+          {
+            id: `cli-${reconUserId}`,
+            userId: reconUserId,
+            clientCode: reconUserId.toUpperCase(),
+            name: 'Reconciled Admin Client',
+            email: reconEmail,
+            phone: reconPhone,
+            passwordHash: reconHash,
+            status: 'ACTIVE',
+            balance: 75000,
+            masterId: 'master-node-0001',
+            brokerId: 'broker-node-0001',
+            subBrokerId: 'subbroker-node-0001',
+            tenantId: 'vertex-default',
+          },
+        ],
+        total: 1,
+        limit,
+        offset,
+        hasMore: false,
+      });
+    }
+    return res.json({ success: true, clients: [], total: 1, limit, offset, hasMore: false });
+  });
+  mockAdminApp.post('/api/internal/v1/auth/lookup-credential', (req, res) => {
+    const id = String(req.body?.identifier || '').trim().toLowerCase();
+    if (id === jitEmail.toLowerCase() || id === jitUserId.toLowerCase() || id.endsWith(jitPhone.slice(-10))) {
+      return res.json({
+        found: true,
+        user: {
+          id: `cli-${jitUserId}`,
+          userId: jitUserId,
+          name: 'JIT Recovered Trader',
+          email: jitEmail,
+          phone: jitPhone,
+          passwordHash: jitHash,
+          role: 'CLIENT',
+          status: 'ACTIVE',
+          balance: 42000,
+          masterId: 'master-node-0001',
+          brokerId: 'broker-node-0001',
+          tenantId: 'vertex-default',
+        },
+      });
+    }
+    return res.status(404).json({ found: false });
+  });
+  mockAdminApp.post('/api/internal/v1/*', (req, res) => {
+    adminS2SEvents.push({ path: req.originalUrl, body: req.body });
+    res.json({ success: true });
+  });
+
+  const mockUserPanelApp = express();
+  mockUserPanelApp.use(express.json());
+  mockUserPanelApp.post('/api/internal/v1/*', (req, res) => {
+    userPanelS2SEvents.push({ path: req.originalUrl, body: req.body });
+    res.json({ success: true });
+  });
+
+  const apiApp = express();
+  apiApp.use(express.json({ verify: (req: any, _res, buf) => { req.rawBody = buf.toString('utf8'); } }));
+  apiApp.use(cookieParser());
+  apiApp.use(resolveTenantMiddleware);
+  apiApp.use('/api/auth', authRoutes);
+  apiApp.use('/api/trading', tradingRoutes);
+  apiApp.use('/api/wallet', tradingRoutes);
+  apiApp.use('/api', tradingRoutes);
+  apiApp.use(errorHandler);
+
+  const mockAdminServer = http.createServer(mockAdminApp);
+  const mockUserPanelServer = http.createServer(mockUserPanelApp);
+  const apiServer = http.createServer(apiApp);
+
+  await Promise.all([
+    new Promise<void>((r) => mockAdminServer.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => mockUserPanelServer.listen(0, '127.0.0.1', r)),
+    new Promise<void>((r) => apiServer.listen(0, '127.0.0.1', r)),
+  ]);
+
+  const mockAdminUrl = `http://127.0.0.1:${(mockAdminServer.address() as any).port}`;
+  const mockUserPanelUrl = `http://127.0.0.1:${(mockUserPanelServer.address() as any).port}`;
+  const apiBaseUrl = `http://127.0.0.1:${(apiServer.address() as any).port}`;
+
+  const prevEnv = {
+    ADMIN_PANEL_URL: process.env.ADMIN_PANEL_URL,
+    CENTRAL_ADMIN_URL: process.env.CENTRAL_ADMIN_URL,
+    CENTRAL_ADMIN_BASE_URL: process.env.CENTRAL_ADMIN_BASE_URL,
+    USER_PANEL_URL: process.env.USER_PANEL_URL,
+    USER_PANEL_INTERNAL_URL: process.env.USER_PANEL_INTERNAL_URL,
+  };
+  process.env.ADMIN_PANEL_URL = mockAdminUrl;
+  process.env.CENTRAL_ADMIN_URL = mockAdminUrl;
+  process.env.CENTRAL_ADMIN_BASE_URL = mockAdminUrl;
+  process.env.USER_PANEL_URL = mockUserPanelUrl;
+  process.env.USER_PANEL_INTERNAL_URL = mockUserPanelUrl;
+  centralAdminEventClient.setBaseUrl(mockAdminUrl);
+
+  try {
+    // 6a. Startup background reconciliation
+    const reconSummary = await authService.reconcileClientsFromAdmin({ adminUrl: mockAdminUrl });
+    assert(reconSummary.upserted >= 1, 'Startup reconciliation upserts missing clients from export-clients');
+    const pgReconUser = await pgDb.query(`SELECT email, master_id, broker_id, sub_broker_id, is_verified FROM users WHERE LOWER(user_id) = LOWER($1) LIMIT 1;`, [reconUserId]);
+    assert(pgReconUser.rows[0]?.email === reconEmail.toLowerCase(), 'Reconciled client email normalized in PostgreSQL');
+    assert(pgReconUser.rows[0]?.is_verified === true, 'Reconciled client marked is_verified = true');
+    assert(pgReconUser.rows[0]?.sub_broker_id === 'subbroker-node-0001', 'Reconciled client preserves hierarchy IDs');
+    const reconWallet = await postgresWalletRepository.getWallet(tenantId, reconUserId);
+    assert(reconWallet?.available_balance === 75000, 'Reconciled client wallet seeded with Admin balance');
+
+    // Login reconciled client by email (upper/mixed case) + phone
+    const reconLoginEmail = await fetch(`${apiBaseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: reconEmail, password: reconPass }),
+    });
+    assert(reconLoginEmail.status === 200, 'Reconciled client logs in via email without Account not found');
+    const reconLoginPhone = await fetch(`${apiBaseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: reconPhone.slice(-10), password: reconPass }),
+    });
+    assert(reconLoginPhone.status === 200, 'Reconciled client logs in via 10-digit phone number');
+
+    // 6b. Hardened POST /api/auth/register + S2S UPSERT to both Admin-Dashbord & User-Panel-Dashbord
+    const regUserId = `http_trd_${Date.now()}`;
+    const regRawEmail = `  HTTP_${Date.now()}@Example.COM `;
+    const regPhone = `+9196${Math.floor(10000000 + Math.random() * 89999999)}`;
+    const regPass = 'HttpSecure@2026';
+    const regResp = await fetch(`${apiBaseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'HTTP Persistence Trader',
+        userId: regUserId,
+        email: regRawEmail,
+        phone: regPhone,
+        password: regPass,
+        confirmPassword: regPass,
+      }),
+    });
+    const regData: any = await regResp.json();
+    assert(regResp.status === 201 && Boolean(regData.token), 'POST /api/auth/register creates user & issues token');
+    const pgReg = await pgDb.query(`SELECT email, password_hash FROM users WHERE LOWER(user_id) = LOWER($1) LIMIT 1;`, [regUserId]);
+    assert(pgReg.rows[0]?.email === regRawEmail.trim().toLowerCase(), 'Registered email normalized and committed to PostgreSQL');
+    assert(String(pgReg.rows[0]?.password_hash || '').startsWith('$2'), 'Registered password hashed with bcrypt');
+    assert(Boolean(db.findUserByEmail(regRawEmail)), 'Registered user mirrored to .vertex_db_store.json');
+
+    await new Promise((r) => setTimeout(r, 350));
+    const adminUpsert = adminS2SEvents.find((e) => e.path === '/api/internal/v1/hierarchy/sync' && e.body?.userId === regUserId);
+    const panelUpsert = userPanelS2SEvents.find((e) => e.path === '/api/internal/v1/hierarchy/sync' && e.body?.userId === regUserId);
+    assert(Boolean(adminUpsert) && adminUpsert?.body?.action === 'UPSERT', 'Admin-Dashbord receives S2S UPSERT on registration');
+    assert(Boolean(panelUpsert) && panelUpsert?.body?.action === 'UPSERT', 'User-Panel-Dashbord receives S2S UPSERT on registration');
+
+    // Login newly registered user via email + phone + userId
+    for (const [label, ident] of [['userId', regUserId], ['email', regRawEmail.trim().toUpperCase()], ['phone', regPhone]]) {
+      const lr = await fetch(`${apiBaseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: ident, password: regPass }),
+      });
+      assert(lr.status === 200, `Multi-identifier login succeeds using ${label}`);
+    }
+
+    // 6c. Hardened POST /api/auth/login JIT lookup recovery
+    const jitResp = await fetch(`${apiBaseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: jitEmail.toUpperCase(), password: jitPass }),
+    });
+    const jitBody: any = await jitResp.json();
+    assert(jitResp.status === 200 && Boolean(jitBody.token), 'JIT login recovers missing account from Admin-Dashbord without Account not found');
+    const jitWallet = await postgresWalletRepository.getWallet(tenantId, jitUserId);
+    assert(jitWallet?.available_balance === 42000, 'JIT provisioned wallet with authoritative balance');
+
+    // 6d. End-to-End Deposit, Order, Position Square-Off, Withdraw & History + S2S Webhooks
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${jitBody.token}`,
+    };
+
+    const depRes = await fetch(`${apiBaseUrl}/api/wallet/deposit`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ amount: 250000, method: 'UPI Instant' }),
+    });
+    const depJson: any = await depRes.json();
+    assert(depRes.status === 200 && depJson.wallet?.availableBalance === 292000, 'POST /api/wallet/deposit updates PostgreSQL balance accurately (42000 + 250000 = 292000)');
+
+    const ordRes = await fetch(`${apiBaseUrl}/api/orders`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ symbol: 'RELIANCE', side: 'BUY', lots: 1, orderType: 'MARKET', product: 'INTRADAY' }),
+    });
+    const ordJson: any = await ordRes.json();
+    assert(ordRes.status === 200 && ordJson.success === true && ordJson.wallet?.usedMargin > 0, 'POST /api/orders executes market order and locks exact margin');
+
+    const [ordersListRes, tradesListRes, posListRes] = await Promise.all([
+      fetch(`${apiBaseUrl}/api/orders`, { headers: authHeaders }).then((r) => r.json()),
+      fetch(`${apiBaseUrl}/api/trades`, { headers: authHeaders }).then((r) => r.json()),
+      fetch(`${apiBaseUrl}/api/positions`, { headers: authHeaders }).then((r) => r.json()),
+    ]);
+    assert((ordersListRes.orders || []).length >= 1, 'GET /api/orders returns executed orders from PostgreSQL');
+    assert((tradesListRes.trades || []).length >= 1, 'GET /api/trades returns executed trades across tenant aliases');
+    assert((posListRes.positions || []).length >= 1, 'GET /api/positions returns open position with live LTP');
+
+    const closePosId = ordJson.position?.id || 'RELIANCE';
+    const sqRes = await fetch(`${apiBaseUrl}/api/positions/${encodeURIComponent(closePosId)}/square-off`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ price: (ordJson.trade?.execution_price || 2950) + 10 }),
+    });
+    const sqJson: any = await sqRes.json();
+    const expectedPnL = 10 * (ordJson.position?.qty || 1);
+    assert(sqRes.status === 200 && sqJson.wallet?.usedMargin === 0, 'POST /api/positions/:id/square-off releases margin to 0');
+    assert(Math.abs((sqJson.wallet?.availableBalance || 0) - (292000 + expectedPnL)) < 0.01, 'Position square-off credits exact realized PnL to availableBalance');
+
+    const wdrRes = await fetch(`${apiBaseUrl}/api/wallet/withdraw`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ amount: 12000, bankName: 'HDFC Bank' }),
+    });
+    const wdrJson: any = await wdrRes.json();
+    assert(wdrRes.status === 200 && Math.abs((wdrJson.wallet?.availableBalance || 0) - (292000 + expectedPnL - 12000)) < 0.01, 'POST /api/wallet/withdraw atomically deducts availableBalance & blocks payout');
+    assert(wdrJson.wallet?.blockedBalance === 12000, 'POST /api/wallet/withdraw sets blockedBalance = 12000');
+
+    const txHistJson: any = await fetch(`${apiBaseUrl}/api/wallet/transactions`, { headers: authHeaders }).then((r) => r.json());
+    assert((txHistJson.transactions || []).length >= 2, 'GET /api/wallet/transactions returns deposit and withdrawal history');
+
+    // Allow async S2S webhook queue + mirror deliveries to settle
+    await new Promise((r) => setTimeout(r, 700));
+
+    for (const targetLabel of ['Admin-Dashbord', 'User-Panel-Dashbord']) {
+      const bucket = targetLabel === 'Admin-Dashbord' ? adminS2SEvents : userPanelS2SEvents;
+      const hasTrade = bucket.some((e) => e.path === '/api/internal/v1/events/trade-executed' && e.body?.payload?.userId === jitUserId);
+      const hasPos = bucket.some((e) => e.path === '/api/internal/v1/events/position-updated' && e.body?.payload?.userId === jitUserId);
+      const hasLedger = bucket.some((e) => e.path === '/api/internal/v1/events/ledger-updated' && e.body?.payload?.userId === jitUserId);
+      const fundUpd = bucket.filter((e) => e.path === '/api/internal/v1/events/fund-transaction-updated' && e.body?.payload?.userId === jitUserId);
+      assert(hasTrade, `${targetLabel} received S2S trade.executed webhook`);
+      assert(hasPos, `${targetLabel} received S2S position.updated webhook`);
+      assert(hasLedger, `${targetLabel} received S2S ledger.updated webhook`);
+      assert(fundUpd.length > 0 && fundUpd.every((e) => typeof e.body?.payload?.availableBalance === 'number'), `${targetLabel} received S2S fund.transaction_updated with numeric availableBalance`);
+    }
+
+    assert(pgDb.isConnectionOrQuotaError(new Error('Your account or project has exceeded the quota')), 'Quota error triggers graceful DB failover detection');
+  } finally {
+    process.env.ADMIN_PANEL_URL = prevEnv.ADMIN_PANEL_URL;
+    process.env.CENTRAL_ADMIN_URL = prevEnv.CENTRAL_ADMIN_URL;
+    process.env.CENTRAL_ADMIN_BASE_URL = prevEnv.CENTRAL_ADMIN_BASE_URL;
+    process.env.USER_PANEL_URL = prevEnv.USER_PANEL_URL;
+    process.env.USER_PANEL_INTERNAL_URL = prevEnv.USER_PANEL_INTERNAL_URL;
+    mockAdminServer.close();
+    mockUserPanelServer.close();
+    apiServer.close();
+  }
 
   console.log('\n================================================================');
   console.log(`INTEGRATION TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);

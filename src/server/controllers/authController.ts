@@ -105,7 +105,7 @@ export class AuthController {
 
   public async login(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const loginIdentifier = req.body?.userId || req.body?.identifier || req.body?.email || req.body?.user_id;
+      const loginIdentifier = req.body?.userId || req.body?.identifier || req.body?.email || req.body?.user_id || req.body?.phone || req.body?.mobile;
       const validatedData = loginSchema.parse({
         ...req.body,
         userId: loginIdentifier,

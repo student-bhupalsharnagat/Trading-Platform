@@ -1,6 +1,7 @@
 import { pgDb, DbClient } from '../../db/postgres.ts';
 import { ITradingTradeRepository, TradingTrade } from './ITradingTradeRepository.ts';
 import { cleanNumeric } from '../../utils/cleanNumeric.ts';
+import { getSearchTenants } from '../../utils/tenantHelper.ts';
 
 export class PostgresTradeRepository implements ITradingTradeRepository {
   private mapRow(row: any): TradingTrade {
@@ -59,15 +60,17 @@ export class PostgresTradeRepository implements ITradingTradeRepository {
   }
 
   public async getTrades(tenantId: string, userId?: string, client?: DbClient, limit: number = 500, offset: number = 0): Promise<TradingTrade[]> {
-    let sql = `SELECT * FROM trading_trades WHERE tenant_id = $1`;
-    const params: any[] = [tenantId];
+    const searchTenants = getSearchTenants(tenantId);
+    let sql = `SELECT * FROM trading_trades WHERE tenant_id = ANY($1)`;
+    const params: any[] = [searchTenants];
 
     if (userId) {
       params.push(userId);
-      sql += ` AND user_id = $${params.length}`;
+      sql += ` AND (user_id = $${params.length} OR LOWER(user_id) = LOWER($${params.length}))`;
     }
 
-    sql += ` ORDER BY executed_at DESC`;
+    params.push(tenantId);
+    sql += ` ORDER BY (CASE WHEN tenant_id = $${params.length} THEN 0 ELSE 1 END), executed_at DESC`;
 
     if (limit > 0) {
       params.push(limit);
@@ -80,7 +83,15 @@ export class PostgresTradeRepository implements ITradingTradeRepository {
     sql += `;`;
 
     const res = client ? await client.query(sql, params) : await pgDb.query(sql, params);
-    return res.rows.map((r) => this.mapRow(r));
+    const seen = new Set<string>();
+    const uniqueTrades: TradingTrade[] = [];
+    for (const r of res.rows) {
+      if (!seen.has(r.id)) {
+        seen.add(r.id);
+        uniqueTrades.push(this.mapRow(r));
+      }
+    }
+    return uniqueTrades;
   }
 
   public async getTradesByOrder(tenantId: string, orderId: string, client?: DbClient): Promise<TradingTrade[]> {

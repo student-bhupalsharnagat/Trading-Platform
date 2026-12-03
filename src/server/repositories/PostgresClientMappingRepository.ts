@@ -310,161 +310,167 @@ export class PostgresClientMappingRepository {
     const balance = !isNaN(initialBalNum) && initialBalNum >= 0 ? initialBalNum : (accountType === 'demo' ? (userData.demo_balance !== undefined ? Number(userData.demo_balance) : 1000000.0) : 0.0);
 
     const tenants = Array.from(new Set([tId, targetTenantId, 'TNT-001', 'vertex-default']));
+    const hashToSave = userData.password_hash || userData.passwordHash || '';
 
-    for (const tenant of tenants) {
-      try {
-        const hashToSave = userData.password_hash || userData.passwordHash || '';
-        await pgDb.query(
-          `INSERT INTO users (
-            id, tenant_id, full_name, user_id, country_code, mobile, email,
-            password_hash, role, parent_id, hierarchy_path, is_verified, status,
-            account_type, demo_balance, client_code, master_id, broker_id, sub_broker_id,
-            referral_code, referred_by, created_at, updated_at
-          ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7,
-            $8, $9, $10, $11, $12, $13,
-            $14, $15, $16, $17, $18, $19,
-            $20, $21, NOW(), NOW()
-          )
-          ON CONFLICT (tenant_id, user_id) DO UPDATE SET
-            full_name = EXCLUDED.full_name,
-            email = COALESCE(EXCLUDED.email, users.email),
-            password_hash = CASE WHEN EXCLUDED.password_hash != '' THEN EXCLUDED.password_hash ELSE users.password_hash END,
-            client_code = COALESCE(EXCLUDED.client_code, users.client_code),
-            parent_id = EXCLUDED.parent_id,
-            hierarchy_path = EXCLUDED.hierarchy_path,
-            master_id = EXCLUDED.master_id,
-            broker_id = EXCLUDED.broker_id,
-            sub_broker_id = EXCLUDED.sub_broker_id,
-            referral_code = COALESCE(EXCLUDED.referral_code, users.referral_code),
-            referred_by = COALESCE(EXCLUDED.referred_by, users.referred_by),
-            status = EXCLUDED.status,
-            is_verified = EXCLUDED.is_verified,
-            demo_balance = CASE WHEN EXCLUDED.demo_balance > 0 THEN EXCLUDED.demo_balance ELSE users.demo_balance END,
-            updated_at = NOW();`,
-          [
-            tenant === tId ? id : `usr-${tenant}-${normUserId}`,
-            tenant,
-            userData.full_name || normUserId,
-            normUserId,
-            userData.country_code || '+91',
-            userData.mobile || '9876543210',
-            userData.email || `${normUserId}@client.com`,
-            hashToSave,
-            role,
-            parentId,
-            hierarchyPath,
-            userData.is_verified !== false,
-            userData.status || 'active',
-            accountType,
-            balance,
-            userData.client_code || normUserId,
-            masterId,
-            brokerId,
-            subBrokerId,
-            userData.referral_code || null,
-            userData.referred_by || null,
-          ]
-        );
+    await pgDb.transaction(async (client) => {
+      for (const tenant of tenants) {
+        const isPrimaryTenant = tenant === tenants[0];
+        try {
+          await client.query(
+            `INSERT INTO users (
+              id, tenant_id, full_name, user_id, country_code, mobile, email,
+              password_hash, role, parent_id, hierarchy_path, is_verified, status,
+              account_type, demo_balance, client_code, master_id, broker_id, sub_broker_id,
+              referral_code, referred_by, created_at, updated_at
+            ) VALUES (
+              $1, $2, $3, $4, $5, $6, $7,
+              $8, $9, $10, $11, $12, $13,
+              $14, $15, $16, $17, $18, $19,
+              $20, $21, NOW(), NOW()
+            )
+            ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+              full_name = EXCLUDED.full_name,
+              email = COALESCE(EXCLUDED.email, users.email),
+              password_hash = CASE WHEN EXCLUDED.password_hash != '' THEN EXCLUDED.password_hash ELSE users.password_hash END,
+              client_code = COALESCE(EXCLUDED.client_code, users.client_code),
+              parent_id = EXCLUDED.parent_id,
+              hierarchy_path = EXCLUDED.hierarchy_path,
+              master_id = EXCLUDED.master_id,
+              broker_id = EXCLUDED.broker_id,
+              sub_broker_id = EXCLUDED.sub_broker_id,
+              referral_code = COALESCE(EXCLUDED.referral_code, users.referral_code),
+              referred_by = COALESCE(EXCLUDED.referred_by, users.referred_by),
+              status = EXCLUDED.status,
+              is_verified = EXCLUDED.is_verified,
+              demo_balance = CASE WHEN EXCLUDED.demo_balance > 0 THEN EXCLUDED.demo_balance ELSE users.demo_balance END,
+              updated_at = NOW();`,
+            [
+              tenant === tId ? id : `usr-${tenant}-${normUserId}`,
+              tenant,
+              userData.full_name || normUserId,
+              normUserId,
+              userData.country_code || '+91',
+              userData.mobile || '9876543210',
+              userData.email || `${normUserId}@client.com`,
+              hashToSave,
+              role,
+              parentId,
+              hierarchyPath,
+              userData.is_verified !== false,
+              userData.status || 'active',
+              accountType,
+              balance,
+              userData.client_code || normUserId,
+              masterId,
+              brokerId,
+              subBrokerId,
+              userData.referral_code || null,
+              userData.referred_by || null,
+            ]
+          );
 
-        await pgDb.query(
-          `INSERT INTO trading_platform_accounts (
-            id, tenant_id, user_id, client_code, name, email, phone,
-            password_hash, role, broker_id, status, created_at, updated_at
-          ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7,
-            $8, $9, $10, $11, NOW(), NOW()
-          )
-          ON CONFLICT (tenant_id, user_id) DO UPDATE SET
-            name = EXCLUDED.name,
-            email = COALESCE(EXCLUDED.email, trading_platform_accounts.email),
-            phone = COALESCE(EXCLUDED.phone, trading_platform_accounts.phone),
-            password_hash = CASE WHEN EXCLUDED.password_hash != '' THEN EXCLUDED.password_hash ELSE trading_platform_accounts.password_hash END,
-            client_code = COALESCE(EXCLUDED.client_code, trading_platform_accounts.client_code),
-            broker_id = EXCLUDED.broker_id,
-            status = EXCLUDED.status,
-            updated_at = NOW();`,
-          [
-            id,
-            tenant,
-            normUserId,
-            userData.client_code || normUserId,
-            userData.full_name || normUserId,
-            userData.email || `${normUserId}@client.com`,
-            userData.mobile || '9876543210',
-            hashToSave,
-            role,
-            brokerId,
-            userData.status || 'ACTIVE',
-          ]
-        ).catch(() => {});
+          await client.query(
+            `INSERT INTO trading_platform_accounts (
+              id, tenant_id, user_id, client_code, name, email, phone,
+              password_hash, role, broker_id, status, created_at, updated_at
+            ) VALUES (
+              $1, $2, $3, $4, $5, $6, $7,
+              $8, $9, $10, $11, NOW(), NOW()
+            )
+            ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+              name = EXCLUDED.name,
+              email = COALESCE(EXCLUDED.email, trading_platform_accounts.email),
+              phone = COALESCE(EXCLUDED.phone, trading_platform_accounts.phone),
+              password_hash = CASE WHEN EXCLUDED.password_hash != '' THEN EXCLUDED.password_hash ELSE trading_platform_accounts.password_hash END,
+              client_code = COALESCE(EXCLUDED.client_code, trading_platform_accounts.client_code),
+              broker_id = EXCLUDED.broker_id,
+              status = EXCLUDED.status,
+              updated_at = NOW();`,
+            [
+              tenant === tId ? id : `tpa-${tenant}-${normUserId}`,
+              tenant,
+              normUserId,
+              userData.client_code || normUserId,
+              userData.full_name || normUserId,
+              userData.email || `${normUserId}@client.com`,
+              userData.mobile || '9876543210',
+              hashToSave,
+              role,
+              brokerId,
+              userData.status || 'ACTIVE',
+            ]
+          );
 
-        await pgDb.query(
-          `INSERT INTO client_mappings (
-            id, tenant_id, client_id, user_id, master_id, broker_id, sub_broker_id,
-            parent_id, hierarchy_path, account_type, referral_code, referred_by, created_at, updated_at
-          ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7,
-            $8, $9, $10, $11, $12, NOW(), NOW()
-          )
-          ON CONFLICT (tenant_id, user_id) DO UPDATE SET
-            client_id = EXCLUDED.client_id,
-            master_id = EXCLUDED.master_id,
-            broker_id = EXCLUDED.broker_id,
-            sub_broker_id = EXCLUDED.sub_broker_id,
-            parent_id = EXCLUDED.parent_id,
-            hierarchy_path = EXCLUDED.hierarchy_path,
-            account_type = EXCLUDED.account_type,
-            referral_code = COALESCE(EXCLUDED.referral_code, client_mappings.referral_code),
-            referred_by = COALESCE(EXCLUDED.referred_by, client_mappings.referred_by),
-            updated_at = NOW();`,
-          [
-            `map_${tenant}_${normUserId}`,
-            tenant,
-            id,
-            normUserId,
-            masterId,
-            brokerId,
-            subBrokerId,
-            parentId,
-            hierarchyPath,
-            accountType,
-            userData.referral_code || null,
-            userData.referred_by || null,
-          ]
-        );
+          await client.query(
+            `INSERT INTO client_mappings (
+              id, tenant_id, client_id, user_id, master_id, broker_id, sub_broker_id,
+              parent_id, hierarchy_path, account_type, referral_code, referred_by, created_at, updated_at
+            ) VALUES (
+              $1, $2, $3, $4, $5, $6, $7,
+              $8, $9, $10, $11, $12, NOW(), NOW()
+            )
+            ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+              client_id = EXCLUDED.client_id,
+              master_id = EXCLUDED.master_id,
+              broker_id = EXCLUDED.broker_id,
+              sub_broker_id = EXCLUDED.sub_broker_id,
+              parent_id = EXCLUDED.parent_id,
+              hierarchy_path = EXCLUDED.hierarchy_path,
+              account_type = EXCLUDED.account_type,
+              referral_code = COALESCE(EXCLUDED.referral_code, client_mappings.referral_code),
+              referred_by = COALESCE(EXCLUDED.referred_by, client_mappings.referred_by),
+              updated_at = NOW();`,
+            [
+              `map_${tenant}_${normUserId}`,
+              tenant,
+              id,
+              normUserId,
+              masterId,
+              brokerId,
+              subBrokerId,
+              parentId,
+              hierarchyPath,
+              accountType,
+              userData.referral_code || null,
+              userData.referred_by || null,
+            ]
+          );
 
-        await pgDb.query(
-          `INSERT INTO client_identity_mappings (
-            id, tenant_id, trading_user_id, external_client_id, external_client_code, created_at, updated_at
-          ) VALUES (
-            $1, $2, $3, $4, $5, NOW(), NOW()
-          )
-          ON CONFLICT (tenant_id, trading_user_id) DO UPDATE SET
-            external_client_id = COALESCE(EXCLUDED.external_client_id, client_identity_mappings.external_client_id),
-            external_client_code = COALESCE(EXCLUDED.external_client_code, client_identity_mappings.external_client_code),
-            updated_at = NOW();`,
-          [`cid_${tenant}_${normUserId}`, tenant, normUserId, id, normUserId.toUpperCase()]
-        );
+          await client.query(
+            `INSERT INTO client_identity_mappings (
+              id, tenant_id, trading_user_id, external_client_id, external_client_code, created_at, updated_at
+            ) VALUES (
+              $1, $2, $3, $4, $5, NOW(), NOW()
+            )
+            ON CONFLICT (tenant_id, trading_user_id) DO UPDATE SET
+              external_client_id = COALESCE(EXCLUDED.external_client_id, client_identity_mappings.external_client_id),
+              external_client_code = COALESCE(EXCLUDED.external_client_code, client_identity_mappings.external_client_code),
+              updated_at = NOW();`,
+            [`cid_${tenant}_${normUserId}`, tenant, normUserId, id, normUserId.toUpperCase()]
+          );
 
-        await pgDb.query(
-          `INSERT INTO trading_wallets (
-            id, tenant_id, user_id, available_balance, blocked_balance, used_margin, realized_pnl, updated_at
-          ) VALUES (
-            $1, $2, $3, $4, 0, 0, 0, NOW()
-          )
-          ON CONFLICT (tenant_id, user_id) DO UPDATE SET
-            available_balance = CASE
-              WHEN EXCLUDED.available_balance > 0 THEN EXCLUDED.available_balance
-              ELSE trading_wallets.available_balance
-            END,
-            updated_at = NOW();`,
-          [`wal_${tenant}_${normUserId}`, tenant, normUserId, balance]
-        );
-      } catch (err: any) {
-        console.warn(`[PostgresClientMappingRepository] provision notice for ${tenant}/${normUserId}:`, err.message);
+          await client.query(
+            `INSERT INTO trading_wallets (
+              id, tenant_id, user_id, available_balance, blocked_balance, used_margin, realized_pnl, updated_at
+            ) VALUES (
+              $1, $2, $3, $4, 0, 0, 0, NOW()
+            )
+            ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+              available_balance = CASE
+                WHEN EXCLUDED.available_balance > 0 AND trading_wallets.available_balance = 0 AND trading_wallets.used_margin = 0 THEN EXCLUDED.available_balance
+                ELSE trading_wallets.available_balance
+              END,
+              updated_at = NOW();`,
+            [`wal_${tenant}_${normUserId}`, tenant, normUserId, balance]
+          );
+        } catch (err: any) {
+          if (isPrimaryTenant) {
+            throw err;
+          }
+          console.warn(`[PostgresClientMappingRepository] alias tenant provision notice for ${tenant}/${normUserId}:`, err.message);
+        }
       }
-    }
+    });
   }
 
   /**

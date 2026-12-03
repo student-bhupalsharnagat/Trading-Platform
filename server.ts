@@ -39,6 +39,7 @@ import { seedAjayAccount } from './src/server/services/seedAjayService.ts';
 import { authoritativeTradingDataService } from './src/server/services/authoritativeTradingDataService.ts';
 import { internalEventDispatcher } from './src/server/events/InternalEventDispatcher.ts';
 import { centralApiService } from './src/server/services/centralApiService.ts';
+import { authService } from './src/server/services/authService.ts';
 
 /**
  * Purges all test/dummy users, test client mappings, and seeded records
@@ -619,6 +620,11 @@ async function startServer() {
     } catch (e) {
       console.warn('[ADMIN] Super admin hierarchy init notice:', e);
     }
+    setTimeout(() => {
+      authService.reconcileClientsFromAdmin().catch((err: any) => {
+        console.warn('[Startup Reconciliation] Non-blocking background sync notice:', err?.message || err);
+      });
+    }, 3000).unref?.();
     console.log(`[VERTEX] Server running on http://localhost:${PORT} (env: ${process.env.NODE_ENV || 'development'})`);
     console.log(`[VERTEX] Network URL: http://127.0.0.1:${PORT}`);
   });

@@ -19,6 +19,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'sub_brokers.suspend',
     'clients.view',
     'clients.create',
+    
     'clients.edit',
     'clients.suspend',
     'kyc.view',

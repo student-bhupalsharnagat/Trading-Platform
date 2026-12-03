@@ -168,6 +168,8 @@ export class ManualDepositService {
     });
 
     const hierarchy = internalEventDispatcher.resolveHierarchyContext({ userId });
+    const currentWallet = await postgresWalletRepository.getOrCreateWallet(tenantId, userId).catch(() => null);
+    const curAvail = Number(currentWallet?.available_balance ?? 0);
     const outboxPayload = {
       id: newRequest.id,
       depositId: newRequest.id,
@@ -182,6 +184,10 @@ export class ManualDepositService {
       tradingUserId: userId,
       userName,
       amount: numAmount,
+      balance: curAvail,
+      availableBalance: curAvail,
+      walletBalance: curAvail,
+      ledgerBalance: curAvail,
       type: 'DEPOSIT' as const,
       status: 'PENDING' as const,
       method: cleanMethod,
@@ -580,6 +586,8 @@ export class ManualDepositService {
 
       const effectiveTenant = rejectedRequest.tenant_id || actualTenant;
       const hierarchy = internalEventDispatcher.resolveHierarchyContext({ userId: rejectedRequest.user_id });
+      const currentWallet = await postgresWalletRepository.getOrCreateWallet(effectiveTenant, rejectedRequest.user_id).catch(() => null);
+      const curAvail = Number(currentWallet?.available_balance ?? 0);
       const nowIso = new Date().toISOString();
       const payload = {
         id: rejectedRequest.id,
@@ -594,6 +602,10 @@ export class ManualDepositService {
         tradingUserId: rejectedRequest.user_id,
         userName: rejectedRequest.user_name,
         amount: Number(rejectedRequest.amount),
+        balance: curAvail,
+        availableBalance: curAvail,
+        walletBalance: curAvail,
+        ledgerBalance: curAvail,
         type: 'DEPOSIT' as const,
         method: rejectedRequest.payment_method,
         paymentMethod: rejectedRequest.payment_method,

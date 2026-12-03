@@ -34,10 +34,10 @@ class PostgresDatabase {
         try {
           const poolConfig: PoolConfig = {
             connectionString: databaseUrl,
-            connectionTimeoutMillis: parseInt(process.env.PG_CONNECTION_TIMEOUT_MS || '10000', 10),
-            idleTimeoutMillis: parseInt(process.env.PG_IDLE_TIMEOUT_MS || '30000', 10),
-            max: parseInt(process.env.PG_MAX_POOL_SIZE || '20', 10),
-            min: parseInt(process.env.PG_MIN_POOL_SIZE || '2', 10),
+            connectionTimeoutMillis: parseInt(process.env.PG_CONNECTION_TIMEOUT_MS || '5000', 10),
+            idleTimeoutMillis: parseInt(process.env.PG_IDLE_TIMEOUT_MS || '15000', 10),
+            max: parseInt(process.env.PG_MAX_POOL_SIZE || '8', 10),
+            min: parseInt(process.env.PG_MIN_POOL_SIZE || '0', 10),
             ...(useSsl && !databaseUrl.includes('localhost') && !databaseUrl.includes('127.0.0.1') ? { ssl: { rejectUnauthorized: false } } : {}),
           };
 
@@ -132,8 +132,31 @@ class PostgresDatabase {
           sub_broker_id VARCHAR(64),
           referral_code VARCHAR(64),
           referred_by VARCHAR(64),
+          client_code VARCHAR(64),
+          phone_e164 VARCHAR(40),
+          phone_verified_at TIMESTAMP WITH TIME ZONE,
+          email_verified_at TIMESTAMP WITH TIME ZONE,
+          address TEXT,
+          commission_rate NUMERIC(10, 2) DEFAULT 0,
+          commission_share NUMERIC(10, 2) DEFAULT 0,
+          failed_login_attempts INTEGER DEFAULT 0,
+          locked_until TIMESTAMP WITH TIME ZONE,
+          last_login_ip VARCHAR(64),
+          revoked_sessions JSONB DEFAULT '[]'::jsonb,
           CONSTRAINT uq_users_tenant_user_id UNIQUE (tenant_id, user_id)
         );
+
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS client_code VARCHAR(64);
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_e164 VARCHAR(40);
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_verified_at TIMESTAMP WITH TIME ZONE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMP WITH TIME ZONE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS address TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS commission_rate NUMERIC(10, 2) DEFAULT 0;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS commission_share NUMERIC(10, 2) DEFAULT 0;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER DEFAULT 0;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP WITH TIME ZONE;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_ip VARCHAR(64);
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS revoked_sessions JSONB DEFAULT '[]'::jsonb;
 
         CREATE TABLE IF NOT EXISTS trading_wallets (
           id VARCHAR(64) PRIMARY KEY,
@@ -166,8 +189,12 @@ class PostgresDatabase {
           created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
           cancelled_at TIMESTAMP WITH TIME ZONE,
-          broker_order_id VARCHAR(128)
+          broker_order_id VARCHAR(128),
+          normalized_status VARCHAR(30)
         );
+
+        ALTER TABLE trading_orders ADD COLUMN IF NOT EXISTS broker_order_id VARCHAR(128);
+        ALTER TABLE trading_orders ADD COLUMN IF NOT EXISTS normalized_status VARCHAR(30);
 
         CREATE TABLE IF NOT EXISTS trading_trades (
           id VARCHAR(64) PRIMARY KEY,
@@ -180,9 +207,20 @@ class PostgresDatabase {
           execution_price NUMERIC(18, 4) NOT NULL,
           execution_value NUMERIC(18, 4) NOT NULL,
           realized_pnl NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          fees NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          commission NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          status VARCHAR(30) NOT NULL DEFAULT 'EXECUTED',
+          symbol VARCHAR(64),
+          exchange VARCHAR(32) DEFAULT 'NSE',
           executed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
           created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
         );
+
+        ALTER TABLE trading_trades ADD COLUMN IF NOT EXISTS fees NUMERIC(18, 4) NOT NULL DEFAULT 0;
+        ALTER TABLE trading_trades ADD COLUMN IF NOT EXISTS commission NUMERIC(18, 4) NOT NULL DEFAULT 0;
+        ALTER TABLE trading_trades ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'EXECUTED';
+        ALTER TABLE trading_trades ADD COLUMN IF NOT EXISTS symbol VARCHAR(64);
+        ALTER TABLE trading_trades ADD COLUMN IF NOT EXISTS exchange VARCHAR(32) DEFAULT 'NSE';
 
         CREATE TABLE IF NOT EXISTS trading_positions (
           id VARCHAR(64) PRIMARY KEY,
@@ -194,9 +232,16 @@ class PostgresDatabase {
           realized_pnl NUMERIC(18, 4) NOT NULL DEFAULT 0,
           unrealized_pnl NUMERIC(18, 4) NOT NULL DEFAULT 0,
           margin_used NUMERIC(18, 4) NOT NULL DEFAULT 0,
+          symbol VARCHAR(64),
+          exchange VARCHAR(32) DEFAULT 'NSE',
+          status VARCHAR(30) NOT NULL DEFAULT 'OPEN',
           updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
           CONSTRAINT uq_positions_tenant_user_instrument UNIQUE (tenant_id, user_id, instrument_id)
         );
+
+        ALTER TABLE trading_positions ADD COLUMN IF NOT EXISTS symbol VARCHAR(64);
+        ALTER TABLE trading_positions ADD COLUMN IF NOT EXISTS exchange VARCHAR(32) DEFAULT 'NSE';
+        ALTER TABLE trading_positions ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'OPEN';
 
         CREATE TABLE IF NOT EXISTS trading_fund_transactions (
           id VARCHAR(64) PRIMARY KEY,
@@ -242,28 +287,52 @@ class PostgresDatabase {
           parent_id VARCHAR(64),
           hierarchy_path TEXT,
           account_type VARCHAR(20) NOT NULL DEFAULT 'real',
+          referral_code VARCHAR(64),
+          referred_by VARCHAR(64),
+          commission_share NUMERIC(10, 2) DEFAULT 0,
+          status VARCHAR(20) DEFAULT 'ACTIVE',
           created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
           CONSTRAINT uq_client_mappings_tenant_user UNIQUE (tenant_id, user_id)
         );
 
+        ALTER TABLE client_mappings ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64);
+        ALTER TABLE client_mappings ADD COLUMN IF NOT EXISTS referred_by VARCHAR(64);
+        ALTER TABLE client_mappings ADD COLUMN IF NOT EXISTS commission_share NUMERIC(10, 2) DEFAULT 0;
+        ALTER TABLE client_mappings ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'ACTIVE';
+
+        CREATE TABLE IF NOT EXISTS client_identity_mappings (
+          id VARCHAR(64) PRIMARY KEY,
+          tenant_id VARCHAR(64) NOT NULL,
+          trading_user_id VARCHAR(64) NOT NULL,
+          external_client_id VARCHAR(128),
+          external_client_code VARCHAR(128),
+          created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          CONSTRAINT uq_client_mapping_tenant_user UNIQUE (tenant_id, trading_user_id)
+        );
+
         CREATE TABLE IF NOT EXISTS trading_platform_accounts (
           id VARCHAR(64) PRIMARY KEY,
-          user_id VARCHAR(50) NOT NULL UNIQUE,
-          client_code VARCHAR(50),
-          name VARCHAR(100),
-          email VARCHAR(120),
-          phone VARCHAR(30),
-          role VARCHAR(30) DEFAULT 'CLIENT',
+          user_id VARCHAR(64) NOT NULL,
+          client_code VARCHAR(64),
+          name VARCHAR(255),
+          email VARCHAR(255),
+          phone VARCHAR(64),
+          role VARCHAR(32) DEFAULT 'CLIENT',
           tenant_id VARCHAR(64) DEFAULT 'vertex-default',
           broker_id VARCHAR(64) DEFAULT 'BRK-001',
+          master_id VARCHAR(64),
+          sub_broker_id VARCHAR(64),
+          commission_share NUMERIC(10, 2) DEFAULT 0,
           account_type VARCHAR(20) DEFAULT 'demo',
           demo_balance NUMERIC(15, 2) DEFAULT 0.00,
           is_verified BOOLEAN DEFAULT TRUE,
-          status VARCHAR(20) DEFAULT 'ACTIVE',
+          status VARCHAR(32) DEFAULT 'ACTIVE',
           password_hash VARCHAR(255) DEFAULT '',
           created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+          updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+          CONSTRAINT uq_tpa_tenant_user_id UNIQUE (tenant_id, user_id)
         );
 
         CREATE TABLE IF NOT EXISTS trading_ledger_entries (
@@ -468,10 +537,12 @@ class PostgresDatabase {
   /**
    * Executes a transaction callback.
    * Begins transaction, passes client to callback, commits if callback resolves,
-   * rolls back if callback throws.
+   * rolls back if callback throws. Fails over to PGlite cleanly if external DB fails.
    */
-  public async transaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
-    if (this.isPgLite) {
+  public async transaction<T>(fn: (client: DbClient) => Promise<T>, retriedAfterFailover = false): Promise<T> {
+    await this.init();
+
+    if (this.isPgLite || !this.pool) {
       let releaseMutex: () => void = () => {};
       const prev = this.transactionMutex;
       this.transactionMutex = new Promise<void>((resolve) => {
@@ -498,21 +569,46 @@ class PostgresDatabase {
       }
     }
 
-    const client = await this.getClient();
+    let poolClient: PoolClient | null = null;
     try {
-      await client.query('BEGIN');
-      const result = await fn(client);
-      await client.query('COMMIT');
+      poolClient = await this.pool.connect();
+      const txClient: DbClient = {
+        query: async <Q = any>(sql: string, params?: any[]): Promise<QueryResult<Q>> => {
+          const res = await poolClient!.query(sql, params);
+          return {
+            rows: res.rows,
+            rowCount: res.rowCount ?? res.rows.length,
+          };
+        },
+        release: () => {},
+      };
+      await txClient.query('BEGIN');
+      const result = await fn(txClient);
+      await txClient.query('COMMIT');
       return result;
-    } catch (err) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rbErr) {
-        console.error('[Postgres] Rollback error:', rbErr);
+    } catch (err: any) {
+      if (poolClient) {
+        try {
+          await poolClient.query('ROLLBACK');
+        } catch (rbErr) {
+          if (!this.isConnectionOrQuotaError(rbErr)) {
+            console.error('[Postgres] Rollback error:', rbErr);
+          }
+        }
+      }
+      if (!retriedAfterFailover && this.isConnectionOrQuotaError(err)) {
+        if (poolClient) {
+          try { poolClient.release(true); } catch {}
+          poolClient = null;
+        }
+        await this.failoverToPgLite(err.message);
+        return this.transaction(fn, true);
       }
       throw err;
     } finally {
-      client.release();
+      if (poolClient) {
+        try { poolClient.release(); } catch {}
+      }
     }
   }
 

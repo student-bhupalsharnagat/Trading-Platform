@@ -631,12 +631,18 @@ export class TradingExecutionService {
 
       // 8. Transactional Outbox: Persist outbound event atomically in the same ACID transaction
       const clientMapping = await postgresClientMappingRepository.findByTradingUserId(tenantId, userId, client);
-      const userRecord = db.findUserByUserId(userId);
+      const userRecord = db.findUserByUserId(userId) || db.findUserById(userId);
+      const cmRow = await client
+        .query(`SELECT master_id, broker_id, sub_broker_id FROM client_mappings WHERE LOWER(user_id) = LOWER($1) LIMIT 1;`, [userId])
+        .then((r) => r.rows?.[0])
+        .catch(() => null);
       const clientCode = clientMapping?.external_client_code || userRecord?.user_id.toUpperCase() || userId.toUpperCase();
       const clientName = userRecord?.full_name || userId;
       const hierarchy = internalEventDispatcher.resolveHierarchyContext({
         userId,
-        brokerId: userRecord?.broker_id,
+        masterId: cmRow?.master_id ?? userRecord?.master_id,
+        brokerId: cmRow?.broker_id ?? userRecord?.broker_id,
+        subBrokerId: cmRow?.sub_broker_id ?? userRecord?.sub_broker_id,
       });
 
       const tradePayload = {
@@ -708,6 +714,9 @@ export class TradingExecutionService {
         userId,
         clientId: userId,
         tradingUserId: userId,
+        masterId: hierarchy.masterId,
+        brokerId: hierarchy.brokerId,
+        subBrokerId: hierarchy.subBrokerId,
         positionId: updatedPosition.id,
         symbol: inst.symbol,
         instrumentId: inst.id,
@@ -1118,11 +1127,26 @@ export class TradingExecutionService {
         client
       );
 
+      const closeUserRecord = db.findUserByUserId(userId) || db.findUserById(userId);
+      const closeCmRow = await client
+        .query(`SELECT master_id, broker_id, sub_broker_id FROM client_mappings WHERE LOWER(user_id) = LOWER($1) LIMIT 1;`, [userId])
+        .then((r) => r.rows?.[0])
+        .catch(() => null);
+      const closeHierarchy = internalEventDispatcher.resolveHierarchyContext({
+        userId,
+        masterId: closeCmRow?.master_id ?? closeUserRecord?.master_id,
+        brokerId: closeCmRow?.broker_id ?? closeUserRecord?.broker_id,
+        subBrokerId: closeCmRow?.sub_broker_id ?? closeUserRecord?.sub_broker_id,
+      });
+
       const closedPositionPayload = {
         tenantId,
         userId,
         clientId: userId,
         tradingUserId: userId,
+        masterId: closeHierarchy.masterId,
+        brokerId: closeHierarchy.brokerId,
+        subBrokerId: closeHierarchy.subBrokerId,
         positionId: pos.id,
         symbol: pos.instrument_id,
         quantity: 0,
@@ -1232,8 +1256,6 @@ export class TradingExecutionService {
         );
       }
 
-      const closeHierarchy = internalEventDispatcher.resolveHierarchyContext({ userId });
-      const closeUserRecord = db.findUserByUserId(userId);
       const closeExecutionValue = Number((soQty * soPrice).toFixed(2));
       const closeTradePayload = {
         id: closeTrade.id,

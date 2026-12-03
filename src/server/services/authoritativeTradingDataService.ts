@@ -1685,6 +1685,8 @@ export class AuthoritativeTradingDataService {
 
     const eventType = type === 'DEPOSIT' ? 'deposit.created' : 'withdrawal.created';
     const hLinks = this.resolveHierarchyLinks({ user_id: resolvedUserId });
+    const currentWallet = await postgresWalletRepository.getOrCreateWallet(tenantId, resolvedUserId).catch(() => null);
+    const curAvail = Number(currentWallet?.available_balance ?? 0);
     const fundPayload = {
       id: txId,
       transactionId: txId,
@@ -1697,6 +1699,10 @@ export class AuthoritativeTradingDataService {
       clientId: resolvedUserId,
       tradingUserId: resolvedUserId,
       amount: Number(amount),
+      balance: curAvail,
+      availableBalance: curAvail,
+      walletBalance: curAvail,
+      ledgerBalance: curAvail,
       type,
       status: 'PENDING' as const,
       method: paymentMethod,
@@ -1819,6 +1825,8 @@ export class AuthoritativeTradingDataService {
 
       const eventType = tx.transaction_type === 'DEPOSIT' ? 'deposit.rejected' : 'withdrawal.rejected';
       const hLinks = this.resolveHierarchyLinks({ user_id: tx.user_id });
+      const currentWallet = await postgresWalletRepository.getOrCreateWallet(tenantId, tx.user_id).catch(() => null);
+      const curAvail = Number(currentWallet?.available_balance ?? 0);
       const rejectPayload = {
         id: txId,
         transactionId: txId,
@@ -1831,6 +1839,10 @@ export class AuthoritativeTradingDataService {
         clientId: tx.user_id,
         tradingUserId: tx.user_id,
         amount: Number(tx.amount),
+        balance: curAvail,
+        availableBalance: curAvail,
+        walletBalance: curAvail,
+        ledgerBalance: curAvail,
         type: tx.transaction_type,
         status: 'REJECTED' as const,
         method: tx.payment_method || 'BANK_TRANSFER',

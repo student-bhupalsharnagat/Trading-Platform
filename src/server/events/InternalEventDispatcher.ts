@@ -923,8 +923,12 @@ export class InternalEventDispatcher {
   public async dispatchPositionUpdated(
     payload: PositionUpdatedPayload
   ): Promise<InternalEvent<PositionUpdatedPayload>> {
+    const hierarchy = this.resolveHierarchyContext(payload);
     const enrichedPayload: PositionUpdatedPayload = {
       ...payload,
+      masterId: hierarchy.masterId,
+      brokerId: hierarchy.brokerId,
+      subBrokerId: hierarchy.subBrokerId,
       qty: payload.qty ?? Number(payload.quantity),
       avgPrice: payload.avgPrice ?? Number(payload.averagePrice),
       ltp: payload.ltp ?? Number(payload.currentPrice),
@@ -1007,6 +1011,19 @@ export class InternalEventDispatcher {
     };
 
     await this.dispatch(event);
+
+    if (eventType !== 'fund.transaction_updated') {
+      const updatedEvent: InternalEvent<FundTransactionPayload> = {
+        eventId: `evt-fund-upd-${payload.transactionId}-${Date.now()}`,
+        eventType: 'fund.transaction_updated',
+        tenantId: payload.tenantId,
+        timestamp: new Date().toISOString(),
+        version: 1,
+        payload: enrichedPayload,
+      };
+      await this.dispatch(updatedEvent);
+    }
+
     return event;
   }
 
