@@ -9,6 +9,7 @@ import { transactionalOutboxService } from './TransactionalOutboxService.ts';
 import { tradingWebSocketServer } from '../websocket/WebSocketServer.ts';
 import { internalEventDispatcher } from '../events/InternalEventDispatcher.ts';
 import { postgresClientMappingRepository } from '../repositories/PostgresClientMappingRepository.ts';
+import { authoritativeTradingDataService } from './authoritativeTradingDataService.ts';
 
 let _authServiceRef: any = null;
 async function getAuthServiceRef() {
@@ -939,6 +940,8 @@ export class HierarchyService {
         });
       }
 
+      authoritativeTradingDataService.clearReadCache(['clients', 'kyc', 'snapshot']);
+
       return {
         success: true,
         processed: true,
@@ -990,6 +993,8 @@ export class HierarchyService {
         userId,
         status: newStatus,
       });
+
+      authoritativeTradingDataService.clearReadCache(['clients', 'kyc', 'snapshot']);
 
       return {
         success: true,
@@ -1325,6 +1330,8 @@ export class HierarchyService {
         }, { privilegedOnly: true });
       }
     }
+
+    authoritativeTradingDataService.clearReadCache(['clients', 'kyc', 'snapshot']);
 
     return {
       success: true,

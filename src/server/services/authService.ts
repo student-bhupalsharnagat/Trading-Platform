@@ -1543,19 +1543,25 @@ export class AuthService {
   public async reconcileClientsFromAdmin(options?: {
     adminUrl?: string;
     limit?: number;
-  }): Promise<{ totalFetched: number; upserted: number; skipped?: boolean }> {
+    maxPages?: number;
+    batchSize?: number;
+    batchDelayMs?: number;
+  }): Promise<{ totalFetched: number; upserted: number; pagesProcessed?: number; skipped?: boolean }> {
     if (process.env.DISABLE_OUTBOUND_S2S === 'true' && !options?.adminUrl) {
-      return { totalFetched: 0, upserted: 0, skipped: true };
+      return { totalFetched: 0, upserted: 0, pagesProcessed: 0, skipped: true };
     }
 
-    const limit = options?.limit || 200;
+    const limit = Math.max(1, Math.min(200, options?.limit || 25));
+    const maxPages = Math.max(1, options?.maxPages ?? 5);
+    const batchSize = Math.max(1, Math.min(25, options?.batchSize ?? 25));
+    const batchDelayMs = Math.max(0, options?.batchDelayMs ?? 50);
     let offset = 0;
     let hasMore = true;
     let totalFetched = 0;
     let upserted = 0;
     let pages = 0;
 
-    while (hasMore && pages < 500) {
+    while (hasMore && pages < maxPages) {
       pages++;
       const res = await this.fetchAdminS2S('/api/internal/v1/auth/export-clients', 'GET', {
         query: `?limit=${limit}&offset=${offset}`,
@@ -1576,91 +1582,97 @@ export class AuthService {
 
       totalFetched += clients.length;
 
-      for (const c of clients) {
-        const cleanEmail = c.email ? String(c.email).trim().toLowerCase() : undefined;
-        const userIdBase =
-          (c.userId || c.clientCode || (cleanEmail ? cleanEmail.split('@')[0] : '') || c.id || '')
-            .toString()
-            .trim()
-            .toLowerCase();
-        if (!userIdBase) continue;
+      for (let idx = 0; idx < clients.length; idx += batchSize) {
+        const batch = clients.slice(idx, idx + batchSize);
+        for (const c of batch) {
+          const cleanEmail = c.email ? String(c.email).trim().toLowerCase() : undefined;
+          const userIdBase =
+            (c.userId || c.clientCode || (cleanEmail ? cleanEmail.split('@')[0] : '') || c.id || '')
+              .toString()
+              .trim()
+              .toLowerCase();
+          if (!userIdBase) continue;
 
-        const rawPhone = String(c.phone || '').trim();
-        const normPhone = rawPhone ? PhoneUtils.normalize(rawPhone, '+91') : null;
-        const nationalMobile =
-          normPhone?.nationalNumber ||
-          rawPhone.replace(/\D/g, '').slice(-10) ||
-          '9999999999';
-        const phoneE164 =
-          normPhone?.e164 || (rawPhone.startsWith('+') ? rawPhone : `+91${nationalMobile}`);
-        const statusUpper = String(c.status || 'ACTIVE').toUpperCase();
-        const tenantId = c.tenantId || 'vertex-default';
-        const passwordHash = c.passwordHash || c.password_hash || '';
-        const balance = Number(c.balance ?? 0);
-        const masterId = c.masterId || null;
-        const brokerId = c.brokerId || null;
-        const subBrokerId = c.subBrokerId || null;
-        const clientId = c.id || `usr-${userIdBase}`;
-        const clientCode = c.clientCode || userIdBase.toUpperCase();
-        const parentId = subBrokerId || brokerId || masterId || 'super-admin-root-0001';
-        const hierarchyPath = `root.${masterId || 'master_alpha'}.${brokerId || 'broker_metro'}${subBrokerId ? `.${subBrokerId}` : ''}.${userIdBase}`;
+          const rawPhone = String(c.phone || '').trim();
+          const normPhone = rawPhone ? PhoneUtils.normalize(rawPhone, '+91') : null;
+          const nationalMobile =
+            normPhone?.nationalNumber ||
+            rawPhone.replace(/\D/g, '').slice(-10) ||
+            '9999999999';
+          const phoneE164 =
+            normPhone?.e164 || (rawPhone.startsWith('+') ? rawPhone : `+91${nationalMobile}`);
+          const statusUpper = String(c.status || 'ACTIVE').toUpperCase();
+          const tenantId = c.tenantId || 'vertex-default';
+          const passwordHash = c.passwordHash || c.password_hash || '';
+          const balance = Number(c.balance ?? 0);
+          const masterId = c.masterId || null;
+          const brokerId = c.brokerId || null;
+          const subBrokerId = c.subBrokerId || null;
+          const clientId = c.id || `usr-${userIdBase}`;
+          const clientCode = c.clientCode || userIdBase.toUpperCase();
+          const parentId = subBrokerId || brokerId || masterId || 'super-admin-root-0001';
+          const hierarchyPath = `root.${masterId || 'master_alpha'}.${brokerId || 'broker_metro'}${subBrokerId ? `.${subBrokerId}` : ''}.${userIdBase}`;
 
-        try {
-          await postgresClientMappingRepository.createClientMappingAndWallet(
-            {
+          try {
+            await postgresClientMappingRepository.createClientMappingAndWallet(
+              {
+                id: clientId,
+                user_id: userIdBase,
+                full_name: c.name || userIdBase,
+                country_code: normPhone?.countryCode || '+91',
+                mobile: nationalMobile,
+                email: cleanEmail || `${userIdBase}@client.com`,
+                password_hash: passwordHash,
+                passwordHash,
+                client_code: clientCode,
+                master_id: masterId,
+                broker_id: brokerId,
+                sub_broker_id: subBrokerId,
+                parent_id: parentId,
+                hierarchy_path: hierarchyPath,
+                referral_code: c.referralCode || undefined,
+                role: 'CLIENT',
+                status: statusUpper,
+                is_verified: true,
+                account_type: 'real',
+                demo_balance: Number.isFinite(balance) ? balance : 0,
+                tenant_id: tenantId,
+              },
+              tenantId
+            );
+
+            db.upsertUser({
               id: clientId,
-              user_id: userIdBase,
+              tenant_id: tenantId,
               full_name: c.name || userIdBase,
+              user_id: userIdBase,
+              email: cleanEmail || `${userIdBase}@client.com`,
               country_code: normPhone?.countryCode || '+91',
               mobile: nationalMobile,
-              email: cleanEmail || `${userIdBase}@client.com`,
+              phone_e164: phoneE164,
               password_hash: passwordHash,
-              passwordHash,
-              client_code: clientCode,
+              role: 'CLIENT',
+              parent_id: parentId,
+              hierarchy_path: hierarchyPath,
               master_id: masterId,
               broker_id: brokerId,
               sub_broker_id: subBrokerId,
-              parent_id: parentId,
-              hierarchy_path: hierarchyPath,
               referral_code: c.referralCode || undefined,
-              role: 'CLIENT',
-              status: statusUpper,
+              client_code: clientCode,
               is_verified: true,
-              account_type: 'real',
+              status: statusUpper as any,
+              is_frozen: statusUpper === 'SUSPENDED',
+              created_at: c.createdAt || new Date().toISOString(),
+              updated_at: new Date().toISOString(),
               demo_balance: Number.isFinite(balance) ? balance : 0,
-              tenant_id: tenantId,
-            },
-            tenantId
-          );
-
-          db.upsertUser({
-            id: clientId,
-            tenant_id: tenantId,
-            full_name: c.name || userIdBase,
-            user_id: userIdBase,
-            email: cleanEmail || `${userIdBase}@client.com`,
-            country_code: normPhone?.countryCode || '+91',
-            mobile: nationalMobile,
-            phone_e164: phoneE164,
-            password_hash: passwordHash,
-            role: 'CLIENT',
-            parent_id: parentId,
-            hierarchy_path: hierarchyPath,
-            master_id: masterId,
-            broker_id: brokerId,
-            sub_broker_id: subBrokerId,
-            referral_code: c.referralCode || undefined,
-            client_code: clientCode,
-            is_verified: true,
-            status: statusUpper as any,
-            is_frozen: statusUpper === 'SUSPENDED',
-            created_at: c.createdAt || new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-            demo_balance: Number.isFinite(balance) ? balance : 0,
-          });
-          upserted++;
-        } catch (err: any) {
-          console.warn(`[Startup Reconciliation] Upsert warning for ${userIdBase}:`, err?.message || err);
+            });
+            upserted++;
+          } catch (err: any) {
+            console.warn(`[Startup Reconciliation] Upsert warning for ${userIdBase}:`, err?.message || err);
+          }
+        }
+        if (batchDelayMs > 0 && (idx + batchSize < clients.length || (Boolean(res.data?.hasMore) && clients.length >= limit && pages < maxPages))) {
+          await new Promise((r) => setTimeout(r, batchDelayMs));
         }
       }
 
@@ -1669,9 +1681,9 @@ export class AuthService {
     }
 
     if (totalFetched > 0) {
-      console.log(`[Startup Reconciliation] Synced ${upserted}/${totalFetched} client(s) from Central Admin.`);
+      console.log(`[Startup Reconciliation] Synced ${upserted}/${totalFetched} client(s) across ${pages} page(s) from Central Admin.`);
     }
-    return { totalFetched, upserted };
+    return { totalFetched, upserted, pagesProcessed: pages };
   }
 
   private async dispatchS2SHierarchySync(payload: Record<string, any>): Promise<void> {

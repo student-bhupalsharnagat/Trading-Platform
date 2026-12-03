@@ -97,7 +97,108 @@ function safeUpper(value: unknown, fallback = ''): string {
   return s ? s.toUpperCase() : fallback;
 }
 
+export type TradingReadCacheScope = 'snapshot' | 'clients' | 'positions' | 'orders' | 'trades' | 'funds' | 'kyc';
+
 export class AuthoritativeTradingDataService {
+  private readonly READ_CACHE_TTL_MS = 3000;
+  private readonly READ_CACHE_MAX_ENTRIES = 30;
+  private readCache = new Map<string, { scope: TradingReadCacheScope; data: any; expiresAt: number }>();
+  private readInFlight = new Map<string, Promise<any>>();
+  private readCacheEpochs = new Map<TradingReadCacheScope, number>();
+
+  /**
+   * Coalesces concurrent identical reads via single-flight in-flight deduplication
+   * and serves warm hits within a 3000ms TTL (capped at 30 entries).
+   */
+  private async withReadCache<T>(
+    scope: TradingReadCacheScope,
+    key: string,
+    loader: () => Promise<T>
+  ): Promise<T> {
+    const fullKey = `${scope}:${key}`;
+    const now = Date.now();
+    const cached = this.readCache.get(fullKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.data as T;
+    }
+    if (cached) {
+      this.readCache.delete(fullKey);
+    }
+
+    const existing = this.readInFlight.get(fullKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+
+    const epochBefore = this.readCacheEpochs.get(scope) || 0;
+    const promise = Promise.resolve()
+      .then(loader)
+      .then((data) => {
+        if ((this.readCacheEpochs.get(scope) || 0) === epochBefore) {
+          this.readCache.delete(fullKey);
+          if (this.readCache.size >= this.READ_CACHE_MAX_ENTRIES) {
+            const ts = Date.now();
+            for (const [k, entry] of this.readCache.entries()) {
+              if (entry.expiresAt <= ts) this.readCache.delete(k);
+            }
+            while (this.readCache.size >= this.READ_CACHE_MAX_ENTRIES) {
+              const oldestKey = this.readCache.keys().next().value;
+              if (oldestKey === undefined) break;
+              this.readCache.delete(oldestKey);
+            }
+          }
+          this.readCache.set(fullKey, {
+            scope,
+            data,
+            expiresAt: Date.now() + this.READ_CACHE_TTL_MS,
+          });
+        }
+        return data;
+      })
+      .finally(() => {
+        this.readInFlight.delete(fullKey);
+      });
+
+    this.readInFlight.set(fullKey, promise);
+    return promise;
+  }
+
+  /**
+   * Immediately evicts cached S2S read entries for the mutated scopes (and snapshot).
+   */
+  public clearReadCache(scopes?: TradingReadCacheScope | TradingReadCacheScope[]): void {
+    if (!scopes || (Array.isArray(scopes) && scopes.length === 0)) {
+      const allScopes: TradingReadCacheScope[] = ['snapshot', 'clients', 'positions', 'orders', 'trades', 'funds', 'kyc'];
+      for (const s of allScopes) {
+        this.readCacheEpochs.set(s, (this.readCacheEpochs.get(s) || 0) + 1);
+      }
+      this.readCache.clear();
+      this.readInFlight.clear();
+      return;
+    }
+
+    const targetSet = new Set<TradingReadCacheScope>(Array.isArray(scopes) ? scopes : [scopes]);
+    targetSet.add('snapshot');
+    for (const s of targetSet) {
+      this.readCacheEpochs.set(s, (this.readCacheEpochs.get(s) || 0) + 1);
+    }
+    for (const [k, entry] of this.readCache.entries()) {
+      if (targetSet.has(entry.scope)) {
+        this.readCache.delete(k);
+      }
+    }
+    for (const k of this.readInFlight.keys()) {
+      const scope = k.split(':')[0] as TradingReadCacheScope;
+      if (targetSet.has(scope)) {
+        this.readInFlight.delete(k);
+      }
+    }
+  }
+
+  public getReadCacheStats(): { size: number; inFlight: number } {
+    return { size: this.readCache.size, inFlight: this.readInFlight.size };
+  }
+
   /**
    * Resolves authoritative 4-tier hierarchy links (masterId, brokerId, subBrokerId) for any entity.
    */
@@ -295,6 +396,11 @@ export class AuthoritativeTradingDataService {
    * GET /trading/orders
    */
   public async getOrders(tenantId: string, options: { userId?: string; status?: string; limit?: number } = {}) {
+    const key = `${sanitizeTenant(tenantId) || 'TNT-001'}:${options.userId || ''}:${options.status || ''}:${options.limit || 500}`;
+    return this.withReadCache('orders', key, () => this._getOrders(tenantId, options));
+  }
+
+  private async _getOrders(tenantId: string, options: { userId?: string; status?: string; limit?: number } = {}) {
     const cleanTenant = sanitizeTenant(tenantId) || 'TNT-001';
     const isDefault = isDefaultTenant(cleanTenant);
     const searchTenants = isDefault ? getSearchTenants(cleanTenant) : [cleanTenant];
@@ -570,6 +676,11 @@ export class AuthoritativeTradingDataService {
    * GET /trading/trades
    */
   public async getTrades(tenantId: string, options: { userId?: string; orderId?: string; limit?: number } = {}) {
+    const key = `${sanitizeTenant(tenantId) || 'TNT-001'}:${options.userId || ''}:${options.orderId || ''}:${options.limit || 500}`;
+    return this.withReadCache('trades', key, () => this._getTrades(tenantId, options));
+  }
+
+  private async _getTrades(tenantId: string, options: { userId?: string; orderId?: string; limit?: number } = {}) {
     const cleanTenant = sanitizeTenant(tenantId) || 'TNT-001';
     const isDefault = isDefaultTenant(cleanTenant);
     const searchTenants = isDefault ? getSearchTenants(cleanTenant) : [cleanTenant];
@@ -800,6 +911,11 @@ export class AuthoritativeTradingDataService {
    * GET /trading/positions
    */
   public async getPositions(tenantId: string, options: { userId?: string; status?: string; limit?: number } = {}) {
+    const key = `${sanitizeTenant(tenantId) || 'TNT-001'}:${options.userId || ''}:${options.status || ''}:${options.limit || 500}`;
+    return this.withReadCache('positions', key, () => this._getPositions(tenantId, options));
+  }
+
+  private async _getPositions(tenantId: string, options: { userId?: string; status?: string; limit?: number } = {}) {
     const cleanTenant = sanitizeTenant(tenantId) || 'TNT-001';
     const isDefault = isDefaultTenant(cleanTenant);
     const searchTenants = isDefault ? getSearchTenants(cleanTenant) : [cleanTenant];
@@ -1655,6 +1771,7 @@ export class AuthoritativeTradingDataService {
       },
     });
 
+    this.clearReadCache(['clients', 'snapshot']);
     return mapping;
   }
 
@@ -1759,6 +1876,7 @@ export class AuthoritativeTradingDataService {
       (ws) => ws.userId === resolvedUserId || ['SUPER_ADMIN', 'MASTER', 'BROKER', 'SUB_BROKER'].includes(ws.role)
     );
 
+    this.clearReadCache(['funds', 'clients', 'snapshot']);
     return tx;
   }
 
@@ -1780,9 +1898,13 @@ export class AuthoritativeTradingDataService {
         const effectiveTenant = manualReq.tenant_id || tenantId || 'vertex-default';
         const adminUserObj = { userId: adminId, role: 'SUPER_ADMIN', fullName: adminId };
         if (action === 'APPROVE') {
-          return await manualDepositService.approveRequest(effectiveTenant, txId, adminUserObj);
+          const approved = await manualDepositService.approveRequest(effectiveTenant, txId, adminUserObj);
+          this.clearReadCache(['funds', 'clients', 'snapshot']);
+          return approved;
         } else {
-          return await manualDepositService.rejectRequest(effectiveTenant, txId, adminUserObj, reason);
+          const rejected = await manualDepositService.rejectRequest(effectiveTenant, txId, adminUserObj, reason);
+          this.clearReadCache(['funds', 'clients', 'snapshot']);
+          return rejected;
         }
       }
       const err = new Error(`Fund transaction '${txId}' not found for tenant '${tenantId}'.`);
@@ -1890,6 +2012,7 @@ export class AuthoritativeTradingDataService {
         (ws) => ws.userId === tx.user_id || ['SUPER_ADMIN', 'MASTER', 'BROKER', 'SUB_BROKER'].includes(ws.role)
       );
 
+      this.clearReadCache(['funds', 'clients', 'snapshot']);
       return updated;
     }
 
@@ -2153,6 +2276,7 @@ export class AuthoritativeTradingDataService {
       (ws) => ws.userId === tx.user_id || ['SUPER_ADMIN', 'MASTER', 'BROKER', 'SUB_BROKER'].includes(ws.role)
     );
 
+    this.clearReadCache(['funds', 'clients', 'snapshot']);
     return approvalResult.updatedTx;
   }
 
@@ -2160,6 +2284,21 @@ export class AuthoritativeTradingDataService {
    * Paged, tenant-scoped, read-only query for clients backfill.
    */
   public async getClientsPaged(
+    tenantId: string,
+    options: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      masterId?: string;
+      brokerId?: string;
+      subBrokerId?: string;
+    } = {}
+  ) {
+    const key = `${sanitizeTenant(tenantId) || 'TNT-001'}:${options.page || 1}:${options.limit || 250}:${options.search || ''}:${options.masterId || ''}:${options.brokerId || ''}:${options.subBrokerId || ''}`;
+    return this.withReadCache('clients', key, () => this._getClientsPaged(tenantId, options));
+  }
+
+  private async _getClientsPaged(
     tenantId: string,
     options: {
       page?: number;
@@ -2730,6 +2869,20 @@ export class AuthoritativeTradingDataService {
       status?: string;
     } = {}
   ) {
+    const key = `${sanitizeTenant(tenantId) || 'TNT-001'}:${options.page || 1}:${options.limit || 250}:${options.userId || ''}:${options.type || ''}:${options.status || ''}`;
+    return this.withReadCache('funds', key, () => this._getFundsPaged(tenantId, options));
+  }
+
+  private async _getFundsPaged(
+    tenantId: string,
+    options: {
+      page?: number;
+      limit?: number;
+      userId?: string;
+      type?: 'DEPOSIT' | 'WITHDRAWAL';
+      status?: string;
+    } = {}
+  ) {
     const cleanTenant = sanitizeTenant(tenantId) || 'TNT-001';
     const isDefault = isDefaultTenant(cleanTenant);
     const searchTenants = isDefault ? getSearchTenants(cleanTenant) : [cleanTenant];
@@ -3117,6 +3270,14 @@ export class AuthoritativeTradingDataService {
     tenantId: string,
     options: { page?: number; limit?: number; status?: string; search?: string } = {}
   ) {
+    const key = `${sanitizeTenant(tenantId) || 'TNT-001'}:${options.page || 1}:${options.limit || 250}:${options.status || ''}:${options.search || ''}`;
+    return this.withReadCache('kyc', key, () => this._getKycPaged(tenantId, options));
+  }
+
+  private async _getKycPaged(
+    tenantId: string,
+    options: { page?: number; limit?: number; status?: string; search?: string } = {}
+  ) {
     const cleanTenant = sanitizeTenant(tenantId) || 'TNT-001';
     const page = Math.max(1, Number(options.page || 1));
     const limit = Math.min(1000, Math.max(1, Number(options.limit || 250)));
@@ -3242,6 +3403,11 @@ export class AuthoritativeTradingDataService {
    * Authoritative real-time tick-driven snapshot of active positions, client equity, and live prices.
    */
   public async getSnapshot(tenantId: string, options: { userId?: string } = {}) {
+    const key = `${sanitizeTenant(tenantId) || 'TNT-001'}:${options.userId || ''}`;
+    return this.withReadCache('snapshot', key, () => this._getSnapshot(tenantId, options));
+  }
+
+  private async _getSnapshot(tenantId: string, options: { userId?: string } = {}) {
     const cleanTenant = sanitizeTenant(tenantId) || 'TNT-001';
     const [positionsRes, clientsRes] = await Promise.all([
       this.getPositions(cleanTenant, { userId: options.userId, status: 'OPEN', limit: 500 }).catch(() => ({ positions: [] })),

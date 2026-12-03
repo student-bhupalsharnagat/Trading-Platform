@@ -1176,6 +1176,8 @@ router.post(['/funds/deposit', '/wallet/deposit', '/deposit'], fundsRateLimiter,
       }
     }
 
+    authoritativeTradingDataService.clearReadCache(['funds', 'clients', 'snapshot']);
+
     const pgWallet = await postgresWalletRepository.getOrCreateWallet(tenantId, userId);
 
     const notifications = getTenantNotifications(tenantId);
@@ -1354,6 +1356,7 @@ router.post(['/funds/withdraw', '/wallet/withdraw', '/withdraw'], fundsRateLimit
     }
 
     // Async S2S & real-time WS/SSE broadcasts carrying exact post-transaction availableBalance
+    authoritativeTradingDataService.clearReadCache(['funds', 'clients', 'snapshot']);
     internalEventDispatcher.dispatchFundTransaction('withdrawal.created', fundUpdatePayload).catch(() => {});
     internalEventDispatcher.dispatchLedgerUpdated(ledgerPayload).catch(() => {});
 

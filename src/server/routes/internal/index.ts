@@ -1038,13 +1038,15 @@ router.post(['/emergency/cancel-all-orders', '/emergency/cancel-orders'], async 
     }
 
     await handleIdempotentOperation(req, res, async () => {
-      return orderCancellationService.cancelOrders(
+      const result = await orderCancellationService.cancelOrders(
         tenantId,
         scope,
         userId,
         reason,
         source || 'CENTRAL_ADMIN'
       );
+      authoritativeTradingDataService.clearReadCache(['orders', 'clients', 'snapshot']);
+      return result;
     });
   } catch (err: any) {
     const status = err.statusCode || 500;
@@ -1084,13 +1086,15 @@ router.post(['/emergency/square-off-all', '/emergency/square-off'], async (req: 
     }
 
     await handleIdempotentOperation(req, res, async () => {
-      return positionSquareOffService.squareOffPositions(
+      const result = await positionSquareOffService.squareOffPositions(
         tenantId,
         scope,
         userId,
         reason,
         source || 'CENTRAL_ADMIN'
       );
+      authoritativeTradingDataService.clearReadCache(['orders', 'trades', 'positions', 'clients', 'snapshot']);
+      return result;
     });
   } catch (err: any) {
     const status = err.statusCode || 500;
@@ -1139,13 +1143,15 @@ router.post('/emergency/freeze-user', async (req: InternalAuthorizedRequest, res
     }
 
     await handleIdempotentOperation(req, res, async () => {
-      return emergencyControlService.freezeUser(
+      const result = await emergencyControlService.freezeUser(
         tenantId,
         userId,
         freezeVal,
         reason,
         source || 'CENTRAL_ADMIN'
       );
+      authoritativeTradingDataService.clearReadCache(['clients', 'snapshot']);
+      return result;
     });
   } catch (err: any) {
     const status = err.statusCode || 500;
@@ -2450,6 +2456,7 @@ router.post(['/trading/clients', '/trading/client'], async (req: InternalAuthori
         role: 'CLIENT',
         tenantId: req.body?.tenantId || tenantId,
       });
+      authoritativeTradingDataService.clearReadCache(['clients', 'kyc', 'snapshot']);
       return { success: true, ...result };
     });
   } catch (err: any) {
@@ -2604,6 +2611,7 @@ router.post('/hierarchy/sync', async (req: InternalAuthorizedRequest, res: Respo
         ...req.body,
         tenantId: req.body?.tenantId || tenantId,
       });
+      authoritativeTradingDataService.clearReadCache(['clients', 'kyc', 'snapshot']);
       return { success: true, ...result };
     });
   } catch (err: any) {

@@ -34,6 +34,7 @@ import { TradingWallet } from '../repositories/trading/ITradingWalletRepository.
 import { executionGateway } from '../gateways/ExecutionGateway.ts';
 import { GatewayOrderResult } from '../gateways/types.ts';
 import { cleanNumeric } from '../utils/cleanNumeric.ts';
+import { authoritativeTradingDataService } from './authoritativeTradingDataService.ts';
 
 export interface PlaceOrderInput {
   tenantId: string;
@@ -327,6 +328,8 @@ export class TradingExecutionService {
       const userFilter = (ws: any) => ws.userId === userId || isPrivileged(ws.role);
       tradingWebSocketServer.broadcastToTenant(tenantId, 'order.created', pendingResult.newOrder, userFilter);
       tradingWebSocketServer.broadcastToTenant(tenantId, 'wallet.updated', pendingResult.updatedWallet, userFilter);
+
+      authoritativeTradingDataService.clearReadCache(['orders', 'clients', 'snapshot']);
 
       return {
         success: true,
@@ -1048,6 +1051,8 @@ export class TradingExecutionService {
       }
     }
 
+    authoritativeTradingDataService.clearReadCache(['orders', 'trades', 'positions', 'clients', 'snapshot']);
+
     return {
       success: true,
       order: result.newOrder,
@@ -1481,6 +1486,8 @@ export class TradingExecutionService {
       console.error('[Event] wallet.updated dispatch error on close:', e)
     );
 
+    authoritativeTradingDataService.clearReadCache(['orders', 'trades', 'positions', 'clients', 'snapshot']);
+
     return {
       success: true,
       position: { ...result.pos, quantity: 0 },
@@ -1592,6 +1599,8 @@ export class TradingExecutionService {
     if (result.updatedWallet) {
       tradingWebSocketServer.broadcastToTenant(tenantId, 'wallet.updated', result.updatedWallet, (ws) => ws.userId === userId || isPrivileged(ws.role));
     }
+
+    authoritativeTradingDataService.clearReadCache(['orders', 'clients', 'snapshot']);
 
     return {
       success: true,

@@ -226,12 +226,14 @@ async function runTests() {
   const jitPass = 'JitRecover@2026';
   const jitHash = await bcrypt.hash(jitPass, 10);
 
+  let lastReconLimit = 0;
   const mockAdminApp = express();
   mockAdminApp.use(express.json());
   mockAdminApp.get('/api/internal/v1/auth/export-clients', (req, res) => {
     const sig = req.headers['x-internal-signature'];
     if (!sig) return res.status(401).json({ success: false });
     const limit = Number(req.query.limit || 200);
+    lastReconLimit = limit;
     const offset = Number(req.query.offset || 0);
     if (offset === 0) {
       return res.json({
@@ -337,7 +339,7 @@ async function runTests() {
   try {
     // 6a. Startup background reconciliation
     const reconSummary = await authService.reconcileClientsFromAdmin({ adminUrl: mockAdminUrl });
-    assert(reconSummary.upserted >= 1, 'Startup reconciliation upserts missing clients from export-clients');
+    assert(reconSummary.upserted >= 1 && (reconSummary.pagesProcessed || 0) <= 5 && lastReconLimit <= 25, 'Startup reconciliation upserts missing clients in throttled <=25-client batches');
     const pgReconUser = await pgDb.query(`SELECT email, master_id, broker_id, sub_broker_id, is_verified FROM users WHERE LOWER(user_id) = LOWER($1) LIMIT 1;`, [reconUserId]);
     assert(pgReconUser.rows[0]?.email === reconEmail.toLowerCase(), 'Reconciled client email normalized in PostgreSQL');
     assert(pgReconUser.rows[0]?.is_verified === true, 'Reconciled client marked is_verified = true');
@@ -480,6 +482,95 @@ async function runTests() {
     }
 
     assert(pgDb.isConnectionOrQuotaError(new Error('Your account or project has exceeded the quota')), 'Quota error triggers graceful DB failover detection');
+    assert(pgDb.isConnectionOrQuotaError(new Error('database "trading" does not exist')), 'Missing DB error triggers graceful DB failover detection');
+
+    // 7. Render OOM Hardening: Transient Pool Retry vs Permanent Failover + S2S Coalescing
+    console.log('\n--- TEST 7: Pool Transient Retry, PGlite Singleton & S2S Coalescing ---');
+    const transientErrors = [
+      'timeout exceeded when trying to connect',
+      'Connection terminated unexpectedly',
+      'query read timeout',
+      'too many clients',
+    ];
+    for (const msg of transientErrors) {
+      assert(
+        pgDb.isTransientPoolOrNetworkError(new Error(msg)) && !pgDb.isConnectionOrQuotaError(new Error(msg)),
+        `Transient error "${msg}" retries instead of triggering PGlite failover`
+      );
+    }
+
+    // Exercise transient 250ms retry + multi-statement result array handling without triggering PGlite
+    const isolatedDb: any = new (pgDb.constructor as any)();
+    const realFailoverToPgLite = isolatedDb.failoverToPgLite.bind(isolatedDb);
+    let mockQueryAttempts = 0;
+    let mockFailoverCalled = false;
+    isolatedDb.initialized = true;
+    isolatedDb.isPgLite = false;
+    isolatedDb.failoverToPgLite = async () => { mockFailoverCalled = true; };
+    isolatedDb.pool = {
+      query: async (sql: string) => {
+        mockQueryAttempts++;
+        if (mockQueryAttempts === 1) {
+          throw new Error('timeout exceeded when trying to connect');
+        }
+        if (sql.includes('ALTER TABLE')) {
+          return [{ rows: [], rowCount: 0 }, { rows: [], rowCount: 0 }];
+        }
+        return { rows: [{ ok: 1 }], rowCount: 1 };
+      },
+      connect: async () => ({ query: async () => ({ rows: [], rowCount: 0 }), release: () => {} }),
+      end: async () => {},
+    };
+    const retryQueryRes = await isolatedDb.query('SELECT 1 AS ok');
+    assert(mockQueryAttempts === 2 && retryQueryRes.rows?.[0]?.ok === 1 && !mockFailoverCalled && !isolatedDb.isUsingPgLite(), 'Transient connect timeout retries once after 250ms without PGlite failover');
+    const multiStmtRes = await isolatedDb.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64); ALTER TABLE users ADD COLUMN IF NOT EXISTS master_id VARCHAR(64);');
+    assert(Array.isArray(multiStmtRes.rows) && multiStmtRes.rowCount === 0, 'Multi-statement DDL array result normalizes cleanly without undefined.length error');
+
+    // Verify ALLOW_PGLITE_FAILOVER=false blocks PGlite even on quota/db errors
+    isolatedDb.failoverToPgLite = realFailoverToPgLite;
+    const prevAllow = process.env.ALLOW_PGLITE_FAILOVER;
+    process.env.ALLOW_PGLITE_FAILOVER = 'false';
+    let blockedFailover = false;
+    try {
+      await isolatedDb.failoverToPgLite('exceeded the quota');
+    } catch {
+      blockedFailover = true;
+    } finally {
+      process.env.ALLOW_PGLITE_FAILOVER = prevAllow;
+    }
+    assert(blockedFailover, 'ALLOW_PGLITE_FAILOVER=false strictly blocks PGlite activation');
+
+    // Verify S2S single-flight coalescing + 3000ms cache + immediate invalidation on write
+    authoritativeTradingDataService.clearReadCache();
+    const svcAny: any = authoritativeTradingDataService;
+    const origGetPositions = svcAny._getPositions.bind(svcAny);
+    let underlyingPosCalls = 0;
+    svcAny._getPositions = async (...args: any[]) => {
+      underlyingPosCalls++;
+      await new Promise((r) => setTimeout(r, 40));
+      return origGetPositions(...args);
+    };
+    try {
+      await Promise.all([
+        authoritativeTradingDataService.getPositions(tenantId, { status: 'OPEN', limit: 100 }),
+        authoritativeTradingDataService.getPositions(tenantId, { status: 'OPEN', limit: 100 }),
+        authoritativeTradingDataService.getPositions(tenantId, { status: 'OPEN', limit: 100 }),
+        authoritativeTradingDataService.getPositions(tenantId, { status: 'OPEN', limit: 100 }),
+      ]);
+      assert(underlyingPosCalls === 1, `4 concurrent S2S getPositions requests coalesced into 1 DB read (actual: ${underlyingPosCalls})`);
+
+      // Warm cache hit without hitting DB again
+      await authoritativeTradingDataService.getPositions(tenantId, { status: 'OPEN', limit: 100 });
+      assert(underlyingPosCalls === 1, '3000ms TTL serves subsequent read from cache without hitting DB');
+
+      // Write invalidation immediately clears cache
+      authoritativeTradingDataService.clearReadCache(['positions']);
+      await authoritativeTradingDataService.getPositions(tenantId, { status: 'OPEN', limit: 100 });
+      assert(underlyingPosCalls === 2, 'clearReadCache immediately invalidates stale positions & snapshot entries');
+    } finally {
+      svcAny._getPositions = origGetPositions;
+    }
+    assert(authoritativeTradingDataService.getReadCacheStats().size <= 30, 'Read cache stays within 30-entry cap');
   } finally {
     process.env.ADMIN_PANEL_URL = prevEnv.ADMIN_PANEL_URL;
     process.env.CENTRAL_ADMIN_URL = prevEnv.CENTRAL_ADMIN_URL;

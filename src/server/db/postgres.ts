@@ -19,6 +19,7 @@ class PostgresDatabase {
   private isPgLite = false;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
+  private pgliteInitPromise: Promise<void> | null = null;
 
   public async init(): Promise<void> {
     if (this.initialized) return;
@@ -31,33 +32,49 @@ class PostgresDatabase {
       // When DATABASE_URL is provided, attempt to connect to external PostgreSQL
       if (databaseUrl && databaseUrl.trim().length > 0) {
         const useSsl = isProduction || Boolean(process.env.PG_SSL === 'true' || databaseUrl.includes('sslmode=') || databaseUrl.includes('render.com') || databaseUrl.includes('supabase.co') || databaseUrl.includes('neon.tech'));
-        try {
-          const poolConfig: PoolConfig = {
-            connectionString: databaseUrl,
-            connectionTimeoutMillis: parseInt(process.env.PG_CONNECTION_TIMEOUT_MS || '5000', 10),
-            idleTimeoutMillis: parseInt(process.env.PG_IDLE_TIMEOUT_MS || '15000', 10),
-            max: parseInt(process.env.PG_MAX_POOL_SIZE || '8', 10),
-            min: parseInt(process.env.PG_MIN_POOL_SIZE || '0', 10),
-            ...(useSsl && !databaseUrl.includes('localhost') && !databaseUrl.includes('127.0.0.1') ? { ssl: { rejectUnauthorized: false } } : {}),
-          };
+        const poolConfig: PoolConfig = {
+          connectionString: databaseUrl,
+          connectionTimeoutMillis: parseInt(process.env.PG_CONNECTION_TIMEOUT_MS || '15000', 10),
+          idleTimeoutMillis: parseInt(process.env.PG_IDLE_TIMEOUT_MS || '20000', 10),
+          max: parseInt(process.env.PG_MAX_POOL_SIZE || '15', 10),
+          min: parseInt(process.env.PG_MIN_POOL_SIZE || '0', 10),
+          keepAlive: true,
+          ...(useSsl && !databaseUrl.includes('localhost') && !databaseUrl.includes('127.0.0.1') ? { ssl: { rejectUnauthorized: false } } : {}),
+        };
 
-          const testPool = new Pool(poolConfig);
-          testPool.on('error', (poolErr) => {
-            console.warn('[Postgres Pool Error]', poolErr?.message || poolErr);
-          });
-          // Verify connectivity
-          const client = await testPool.connect();
+        const testPool = new Pool(poolConfig);
+        testPool.on('error', (poolErr) => {
+          console.warn('[Postgres Pool Error]', poolErr?.message || poolErr);
+        });
+
+        try {
+          let client: PoolClient;
+          try {
+            client = await testPool.connect();
+          } catch (firstErr: any) {
+            if (this.isTransientPoolOrNetworkError(firstErr) && !this.isPermanentQuotaOrMissingDbError(firstErr)) {
+              await new Promise((r) => setTimeout(r, 250));
+              client = await testPool.connect();
+            } else {
+              throw firstErr;
+            }
+          }
           client.release();
           this.pool = testPool;
           this.isPgLite = false;
           console.log('[Postgres] Connected to external PostgreSQL pool');
         } catch (err: any) {
-          console.warn(`[DB Failover] External PostgreSQL quota/connection error — switching to embedded PGlite / JSON persistence store: ${err.message}`);
-          if (this.pool) {
-            try { await this.pool.end(); } catch {}
+          if (this.canFailoverToPgLite(err)) {
+            console.warn(`[DB Failover] Permanent PostgreSQL quota/database error — switching to embedded PGlite store: ${err.message}`);
+            try { await testPool.end(); } catch {}
             this.pool = null;
+            await this.initPgLite();
+          } else {
+            // Preserve external pool on transient failure so requests never trigger PGlite OOM
+            console.warn(`[Postgres] Startup connection check failed (retaining external pool without PGlite failover): ${err.message}`);
+            this.pool = testPool;
+            this.isPgLite = false;
           }
-          await this.initPgLite();
         }
       } else {
         console.warn('[Postgres] DATABASE_URL not set — using embedded PGlite / JSON persistence store');
@@ -70,36 +87,77 @@ class PostgresDatabase {
     return this.initPromise;
   }
 
-  public isConnectionOrQuotaError(err: any): boolean {
+  public isTransientPoolOrNetworkError(err: any): boolean {
     if (!err) return false;
     const msg = (err.message || String(err)).toLowerCase();
+    const code = String(err.code || '').toUpperCase();
     return (
-      msg.includes('quota') ||
-      msg.includes('exceeded') ||
+      msg.includes('timeout exceeded when trying to connect') ||
+      msg.includes('connection terminated unexpectedly') ||
+      msg.includes('query read timeout') ||
+      msg.includes('too many clients') ||
       msg.includes('timeout') ||
-      msg.includes('econnrefused') ||
-      msg.includes('enotfound') ||
       msg.includes('connection terminated') ||
       msg.includes('terminating connection') ||
       msg.includes('server closed the connection') ||
       msg.includes('closed the connection') ||
       msg.includes('connection reset') ||
       msg.includes('client has encountered a connection error') ||
-      msg.includes('failed to connect') ||
-      msg.includes('network error')
+      msg.includes('econnreset') ||
+      msg.includes('econnrefused') ||
+      msg.includes('etimedout') ||
+      msg.includes('epipe') ||
+      ['57P01', '53300', '08006', '08001', '08004', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED'].includes(code)
     );
   }
 
+  public isPermanentQuotaOrMissingDbError(err: any): boolean {
+    if (!err) return false;
+    const msg = (err.message || String(err)).toLowerCase();
+    const code = String(err.code || '').toUpperCase();
+    return (
+      msg.includes('exceeded the quota') ||
+      msg.includes('database does not exist') ||
+      (msg.includes('database') && msg.includes('does not exist')) ||
+      (msg.includes('exceeded') && msg.includes('quota')) ||
+      code === '3D000'
+    );
+  }
+
+  public isConnectionOrQuotaError(err: any): boolean {
+    return this.isPermanentQuotaOrMissingDbError(err);
+  }
+
+  private canFailoverToPgLite(err: any): boolean {
+    if (process.env.ALLOW_PGLITE_FAILOVER === 'false') return false;
+    return this.isPermanentQuotaOrMissingDbError(err);
+  }
+
   public async failoverToPgLite(reason?: string): Promise<void> {
+    if (process.env.ALLOW_PGLITE_FAILOVER === 'false') {
+      throw new Error(reason || 'PGlite failover disabled');
+    }
     if (this.isPgLite && this.pglite) return;
-    console.warn(`[DB Failover] External PostgreSQL quota/connection error — switching to embedded PGlite / JSON persistence store${reason ? `: ${reason}` : ''}`);
+    if (this.pgliteInitPromise) {
+      await this.pgliteInitPromise;
+      return;
+    }
+    console.warn(`[DB Failover] Permanent PostgreSQL quota/database error — switching to embedded PGlite store${reason ? `: ${reason}` : ''}`);
     if (this.pool) {
-      try {
-        await this.pool.end();
-      } catch {}
+      const oldPool = this.pool;
       this.pool = null;
+      try {
+        await oldPool.end();
+      } catch {}
     }
     await this.initPgLite();
+  }
+
+  private normalizePgResult<T = any>(res: any): QueryResult<T> {
+    const target = Array.isArray(res) ? res[res.length - 1] : res;
+    const rows: T[] = Array.isArray(target?.rows) ? target.rows : [];
+    const rowCount = typeof target?.rowCount === 'number' ? target.rowCount : rows.length;
+    return { rows, rowCount };
   }
 
   public async ensureFallbackSchema(): Promise<void> {
@@ -398,56 +456,70 @@ class PostgresDatabase {
       this.isPgLite = true;
       return;
     }
-    this.isPgLite = true;
-    this.initialized = true;
-    const dataDir = path.join(process.cwd(), '.vertex_pg_data');
-    if (!fs.existsSync(dataDir)) {
-      try {
-        fs.mkdirSync(dataDir, { recursive: true });
-      } catch {
-        // Fallback to memory
-      }
-    }
-    if (fs.existsSync(dataDir)) {
-      const pidFile = path.join(dataDir, 'postmaster.pid');
-      if (fs.existsSync(pidFile)) {
-        try {
-          fs.unlinkSync(pidFile);
-        } catch {
-          // ignore
-        }
-      }
-      // If dataDir exists but PG_VERSION is missing, the cluster is incomplete/corrupted; clean for fresh persistent init
-      if (!fs.existsSync(path.join(dataDir, 'PG_VERSION'))) {
-        try {
-          fs.rmSync(dataDir, { recursive: true, force: true });
-        } catch {}
-      }
+    if (this.pgliteInitPromise) {
+      return this.pgliteInitPromise;
     }
 
-    try {
-      this.pglite = new PGlite(dataDir);
-      await this.pglite.waitReady;
-    } catch (err: any) {
-      console.warn('[Postgres] Persistent PGlite dataDir error, performing persistent cluster recovery:', err?.message || err);
+    this.pgliteInitPromise = (async () => {
+      this.isPgLite = true;
+      this.initialized = true;
+      const dataDir = path.join(process.cwd(), '.vertex_pg_data');
+      if (!fs.existsSync(dataDir)) {
+        try {
+          fs.mkdirSync(dataDir, { recursive: true });
+        } catch {
+          // Fallback to memory
+        }
+      }
+      if (fs.existsSync(dataDir)) {
+        const pidFile = path.join(dataDir, 'postmaster.pid');
+        if (fs.existsSync(pidFile)) {
+          try {
+            fs.unlinkSync(pidFile);
+          } catch {
+            // ignore
+          }
+        }
+        // If dataDir exists but PG_VERSION is missing, the cluster is incomplete/corrupted; clean for fresh persistent init
+        if (!fs.existsSync(path.join(dataDir, 'PG_VERSION'))) {
+          try {
+            fs.rmSync(dataDir, { recursive: true, force: true });
+          } catch {}
+        }
+      }
+
       try {
-        if (this.pglite) {
-          await this.pglite.close().catch(() => {});
-        }
-        if (fs.existsSync(dataDir)) {
-          fs.rmSync(dataDir, { recursive: true, force: true });
-        }
         this.pglite = new PGlite(dataDir);
         await this.pglite.waitReady;
-      } catch (recoveryErr: any) {
-        console.warn('[Postgres] Persistent recovery error, falling back to memory:', recoveryErr?.message || recoveryErr);
-        this.pglite = new PGlite();
-        await this.pglite.waitReady;
+      } catch (err: any) {
+        console.warn('[Postgres] Persistent PGlite dataDir error, performing persistent cluster recovery:', err?.message || err);
+        try {
+          if (this.pglite) {
+            await this.pglite.close().catch(() => {});
+          }
+          if (fs.existsSync(dataDir)) {
+            fs.rmSync(dataDir, { recursive: true, force: true });
+          }
+          this.pglite = new PGlite(dataDir);
+          await this.pglite.waitReady;
+        } catch (recoveryErr: any) {
+          console.warn('[Postgres] Persistent recovery error, falling back to memory:', recoveryErr?.message || recoveryErr);
+          this.pglite = new PGlite();
+          await this.pglite.waitReady;
+        }
+      }
+      this.isPgLite = true;
+      console.log('[Postgres] Initialized embedded PostgreSQL engine (PGlite)');
+      await this.ensureFallbackSchema();
+    })();
+
+    try {
+      await this.pgliteInitPromise;
+    } finally {
+      if (!this.pglite) {
+        this.pgliteInitPromise = null;
       }
     }
-    this.isPgLite = true;
-    console.log('[Postgres] Initialized embedded PostgreSQL engine (PGlite)');
-    await this.ensureFallbackSchema();
   }
 
   public async query<T = any>(sql: string, params?: any[]): Promise<QueryResult<T>> {
@@ -456,12 +528,22 @@ class PostgresDatabase {
     if (this.pool) {
       try {
         const res = await this.pool.query(sql, params);
-        return {
-          rows: res.rows,
-          rowCount: res.rowCount ?? res.rows.length,
-        };
+        return this.normalizePgResult<T>(res);
       } catch (err: any) {
-        if (this.isConnectionOrQuotaError(err)) {
+        if (this.isTransientPoolOrNetworkError(err) && !this.isPermanentQuotaOrMissingDbError(err)) {
+          await new Promise((r) => setTimeout(r, 250));
+          try {
+            const retryRes = await this.pool.query(sql, params);
+            return this.normalizePgResult<T>(retryRes);
+          } catch (retryErr: any) {
+            if (this.canFailoverToPgLite(retryErr)) {
+              await this.failoverToPgLite(retryErr.message);
+              return this.query<T>(sql, params);
+            }
+            throw retryErr;
+          }
+        }
+        if (this.canFailoverToPgLite(err)) {
           await this.failoverToPgLite(err.message);
           return this.query<T>(sql, params);
         }
@@ -484,18 +566,32 @@ class PostgresDatabase {
     await this.init();
 
     if (this.pool) {
+      const acquireClient = async (): Promise<PoolClient> => {
+        try {
+          return await this.pool!.connect();
+        } catch (err: any) {
+          if (this.isTransientPoolOrNetworkError(err) && !this.isPermanentQuotaOrMissingDbError(err)) {
+            await new Promise((r) => setTimeout(r, 250));
+            return await this.pool!.connect();
+          }
+          throw err;
+        }
+      };
+
       try {
-        const client: PoolClient = await this.pool.connect();
+        const client: PoolClient = await acquireClient();
         return {
           query: async <T = any>(sql: string, params?: any[]): Promise<QueryResult<T>> => {
             try {
               const res = await client.query(sql, params);
-              return {
-                rows: res.rows,
-                rowCount: res.rowCount ?? res.rows.length,
-              };
+              return this.normalizePgResult<T>(res);
             } catch (err: any) {
-              if (this.isConnectionOrQuotaError(err)) {
+              if (this.isTransientPoolOrNetworkError(err) && !this.isPermanentQuotaOrMissingDbError(err)) {
+                await new Promise((r) => setTimeout(r, 250));
+                const retryRes = await client.query(sql, params);
+                return this.normalizePgResult<T>(retryRes);
+              }
+              if (this.canFailoverToPgLite(err)) {
                 await this.failoverToPgLite(err.message);
                 return this.query<T>(sql, params);
               }
@@ -505,7 +601,7 @@ class PostgresDatabase {
           release: () => client.release(),
         };
       } catch (err: any) {
-        if (this.isConnectionOrQuotaError(err)) {
+        if (this.canFailoverToPgLite(err)) {
           await this.failoverToPgLite(err.message);
           return this.getClient();
         }
@@ -539,7 +635,7 @@ class PostgresDatabase {
    * Begins transaction, passes client to callback, commits if callback resolves,
    * rolls back if callback throws. Fails over to PGlite cleanly if external DB fails.
    */
-  public async transaction<T>(fn: (client: DbClient) => Promise<T>, retriedAfterFailover = false): Promise<T> {
+  public async transaction<T>(fn: (client: DbClient) => Promise<T>, retriedAfterFailover = false, retriedTransient = false): Promise<T> {
     await this.init();
 
     if (this.isPgLite || !this.pool) {
@@ -575,10 +671,7 @@ class PostgresDatabase {
       const txClient: DbClient = {
         query: async <Q = any>(sql: string, params?: any[]): Promise<QueryResult<Q>> => {
           const res = await poolClient!.query(sql, params);
-          return {
-            rows: res.rows,
-            rowCount: res.rowCount ?? res.rows.length,
-          };
+          return this.normalizePgResult<Q>(res);
         },
         release: () => {},
       };
@@ -591,18 +684,26 @@ class PostgresDatabase {
         try {
           await poolClient.query('ROLLBACK');
         } catch (rbErr) {
-          if (!this.isConnectionOrQuotaError(rbErr)) {
+          if (!this.isTransientPoolOrNetworkError(rbErr) && !this.isPermanentQuotaOrMissingDbError(rbErr)) {
             console.error('[Postgres] Rollback error:', rbErr);
           }
         }
       }
-      if (!retriedAfterFailover && this.isConnectionOrQuotaError(err)) {
+      if (!retriedTransient && !retriedAfterFailover && this.isTransientPoolOrNetworkError(err) && !this.isPermanentQuotaOrMissingDbError(err)) {
+        if (poolClient) {
+          try { poolClient.release(true); } catch {}
+          poolClient = null;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+        return this.transaction(fn, retriedAfterFailover, true);
+      }
+      if (!retriedAfterFailover && this.canFailoverToPgLite(err)) {
         if (poolClient) {
           try { poolClient.release(true); } catch {}
           poolClient = null;
         }
         await this.failoverToPgLite(err.message);
-        return this.transaction(fn, true);
+        return this.transaction(fn, true, retriedTransient);
       }
       throw err;
     } finally {
@@ -623,6 +724,7 @@ class PostgresDatabase {
     }
     this.initialized = false;
     this.initPromise = null;
+    this.pgliteInitPromise = null;
   }
 
   public isUsingPgLite(): boolean {

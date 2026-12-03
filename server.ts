@@ -371,7 +371,7 @@ async function startServer() {
 
   // Ensure B2B hierarchy & referral columns exist on users
   try {
-    await pgDb.query(`
+    const hierarchyColRes = await pgDb.query(`
       ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by VARCHAR(64);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS master_id VARCHAR(64);
@@ -379,8 +379,9 @@ async function startServer() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS sub_broker_id VARCHAR(64);
       CREATE INDEX IF NOT EXISTS idx_users_broker_id ON users(broker_id);
     `);
+    void hierarchyColRes?.rows?.length;
   } catch (colErr: any) {
-    console.warn('[DB] Hierarchy column check notice:', colErr.message);
+    console.warn('[DB] Hierarchy column check notice:', colErr?.message || colErr);
   }
 
   // Purge test/dummy users only if explicitly requested via environment variable
@@ -621,10 +622,10 @@ async function startServer() {
       console.warn('[ADMIN] Super admin hierarchy init notice:', e);
     }
     setTimeout(() => {
-      authService.reconcileClientsFromAdmin().catch((err: any) => {
+      authService.reconcileClientsFromAdmin({ limit: 25, maxPages: 5, batchSize: 25, batchDelayMs: 50 }).catch((err: any) => {
         console.warn('[Startup Reconciliation] Non-blocking background sync notice:', err?.message || err);
       });
-    }, 3000).unref?.();
+    }, 15000).unref?.();
     console.log(`[VERTEX] Server running on http://localhost:${PORT} (env: ${process.env.NODE_ENV || 'development'})`);
     console.log(`[VERTEX] Network URL: http://127.0.0.1:${PORT}`);
   });

@@ -12,6 +12,7 @@ import { transactionalOutboxService } from './TransactionalOutboxService.ts';
 import { tradingWebSocketServer } from '../websocket/WebSocketServer.ts';
 import { internalEventDispatcher } from '../events/InternalEventDispatcher.ts';
 import { getTenantWallet, getTenantNotifications } from '../trading/tradingStore.ts';
+import { authoritativeTradingDataService } from './authoritativeTradingDataService.ts';
 
 export class ManualDepositService {
   /**
@@ -237,6 +238,7 @@ export class ManualDepositService {
       console.warn('[ManualDeposit] Outbox enqueue notice:', outboxErr);
     }
 
+    authoritativeTradingDataService.clearReadCache(['funds', 'clients', 'snapshot']);
     return newRequest;
   }
 
@@ -497,6 +499,7 @@ export class ManualDepositService {
       console.warn('[ManualDeposit] Notice during post-approval notification:', postSyncErr);
     }
 
+    authoritativeTradingDataService.clearReadCache(['funds', 'clients', 'snapshot']);
     return approvedRequest;
   }
 
@@ -634,6 +637,7 @@ export class ManualDepositService {
       console.warn('[ManualDeposit] Notice during post-rejection notification:', notifErr);
     }
 
+    authoritativeTradingDataService.clearReadCache(['funds', 'clients', 'snapshot']);
     return rejectedRequest;
   }
 }
